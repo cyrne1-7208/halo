@@ -7,11 +7,17 @@ import pytest
 import torch
 import transformers.models.gemma4.modeling_gemma4 as gemma4_modeling
 
+from halo.models import kernel_warmups
 from halo.models.families.gemma4 import (
+    _HIDDEN_NORMS,
     _decoder_layer_forward,
     _GatherPerExpertScale,
+    _norm,
+    _norm_layouts,
+    _norm_residual_add,
     _router_forward,
     apply_gemma4_patches,
+    warm_gemma4_norms,
 )
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -37,6 +43,7 @@ TOP_K = 3
 def upstream_forwards(monkeypatch):
     """Both classes on upstream's forwards for the test, restored on teardown."""
     monkeypatch.delenv("HALO_GEMMA4_OVERLAP_MLP_MOE", raising=False)
+    monkeypatch.delenv("HALO_GEMMA4_FUSED_NORMS", raising=False)
     monkeypatch.setattr(gemma4_modeling.Gemma4TextRouter, "forward", UPSTREAM_ROUTER_FORWARD)
     monkeypatch.setattr(gemma4_modeling.Gemma4TextDecoderLayer, "forward", UPSTREAM_LAYER_FORWARD)
 
@@ -168,11 +175,54 @@ def test_apply_installs_each_patch_once(upstream_forwards):
     assert gemma4_modeling.Gemma4TextDecoderLayer.forward is layer_forward
 
 
-def test_the_overlap_switch_keeps_upstreams_decoder_layer(upstream_forwards, monkeypatch):
+def test_both_switches_off_keep_upstreams_decoder_layer(upstream_forwards, monkeypatch):
     monkeypatch.setenv("HALO_GEMMA4_OVERLAP_MLP_MOE", "0")
+    monkeypatch.setenv("HALO_GEMMA4_FUSED_NORMS", "0")
     apply_gemma4_patches()
     assert gemma4_modeling.Gemma4TextDecoderLayer.forward is UPSTREAM_LAYER_FORWARD
     assert gemma4_modeling.Gemma4TextRouter.forward is _router_forward
+
+
+@pytest.mark.parametrize("switch", ["HALO_GEMMA4_OVERLAP_MLP_MOE", "HALO_GEMMA4_FUSED_NORMS"])
+def test_either_switch_alone_installs_the_layer_and_its_norm_warm_up(upstream_forwards, monkeypatch, switch):
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    monkeypatch.setenv(switch, "0")
+    apply_gemma4_patches()
+    assert gemma4_modeling.Gemma4TextDecoderLayer.forward.__wrapped__ is _decoder_layer_forward
+    assert kernel_warmups._warmups == [warm_gemma4_norms]
+
+
+def test_the_warm_up_covers_every_norm_the_layer_fuses():
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
+    config = model.config.get_text_config()
+    eps = config.rms_norm_eps
+    assert _norm_layouts(model) == {
+        (torch.device("cpu"), torch.float32, torch.float32, config.hidden_size, eps),
+        (torch.device("cpu"), torch.float32, None, config.hidden_size, eps),
+    }
+    fused = {name for layer in model.model.layers for name in _HIDDEN_NORMS if getattr(layer, name, None) is not None}
+    declared = {
+        name
+        for layer in model.model.layers
+        for name, module in layer.named_children()
+        if isinstance(module, gemma4_modeling.Gemma4RMSNorm)
+    }
+    assert fused == declared, "every hidden-size norm of the layer is fused and warmed"
+
+
+def test_a_cpu_call_runs_upstreams_norm_bitwise():
+    model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"])
+    layer = model.model.layers[0]
+    torch.nn.init.normal_(
+        layer.post_feedforward_layernorm.weight, 1.0, 0.2, generator=torch.Generator().manual_seed(8)
+    )
+    shape = (3, 5, model.config.get_text_config().hidden_size)
+    x, branch, residual = (torch.randn(shape, generator=torch.Generator().manual_seed(s)) for s in (9, 10, 11))
+    norm = layer.post_feedforward_layernorm
+    assert torch.equal(_norm(norm, x), norm(x))
+    assert torch.equal(_norm_residual_add(norm, x, residual), residual + norm(x))
+    assert torch.equal(_norm_residual_add(norm, x, residual, branch), residual + norm(x + branch))
+    assert torch.equal(_norm(layer.router.norm, x), layer.router.norm(x))
 
 
 if __name__ == "__main__":

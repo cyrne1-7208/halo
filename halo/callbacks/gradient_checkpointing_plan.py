@@ -22,12 +22,17 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    CALIBRATED_SAFETY,
+    MAX_RETAINED_SHARE,
+    PEAK_GUARD_FRACTION,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
+    TOKEN_SCALED_SAFETY,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
+    calibrate_retained_share,
     candidate_policies,
     fingerprint_mismatches,
     plan_budget_bytes,
@@ -394,30 +399,49 @@ def build_gradient_checkpointing_plan_callback(
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
 
 
+@dataclass(frozen=True)
+class _RelaxedMicrobatch:
+    """The micro-batch of a step with the highest prediction among those run with some layer unchecked."""
+
+    predicted: int
+    token_ratio: float
+    every_n_layers: int
+
+
 class TokenScaledCheckpointingCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed, then before every later micro-batch take
     the least-recompute policy whose prediction, scaled from the measured step by the world's widest micro-batch token
-    count, fits the budget. Every input is world-reduced, so every rank switches at the same micro-batch to the same
-    policy, as FSDP2's gathers and DeepEP's dispatches in a recompute require. :meth:`observe_microbatch` runs before
-    each training forward."""
+    count, fits the budget. The first later step run with some layer unchecked calibrates what such a layer keeps from
+    its observed peak; a later relaxed step whose peak passes :data:`PEAK_GUARD_FRACTION` of the budget drops that
+    calibration, then raises the recompute floor. Every input is world-reduced, so every rank switches at the same
+    micro-batch to the same policy, as FSDP2's gathers and DeepEP's dispatches in a recompute require.
+    :meth:`observe_microbatch` runs before each training forward."""
 
     def __init__(self, context: PlanContext, *, total_device_bytes: int, reader: MemoryReader = CUDA_MEMORY):
         self.context = context
         self.total_device_bytes = total_device_bytes
         self.reader = reader
         self.every_n_layers = 1
+        self.retained_share = MAX_RETAINED_SHARE
+        self.safety = TOKEN_SCALED_SAFETY
+        self.floor_index = 0
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
         self._static_bytes = 0
         self._measured_tokens = 0
         self._measured: StepMemory | None = None
         self._budget = 0
+        self._calibrated = False
+        self._relaxed: _RelaxedMicrobatch | None = None
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self._steps_begun == MEASURE_STEP:
             self._static_bytes = self.reader.allocated()
             self._probe = StepMemoryProbe(model, self.reader)
+        elif self._measured is not None:
+            self.reader.reset_peak()
+            self._relaxed = None
 
     def observe_microbatch(self, model, local_tokens: int) -> None:
         """COLLECTIVE from the measured step on (one all-reduce): record the measured step's widest micro-batch, then
@@ -428,8 +452,17 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
         if self._measured is None:
             self._measured_tokens = max(self._measured_tokens, world_tokens)
             return
-        scaled = scale_step_memory(self._measured, self._static_bytes, world_tokens / max(self._measured_tokens, 1))
-        every_n, predicted = resolve_policy(scaled, self.context.num_layers, self._budget)
+        token_ratio = world_tokens / max(self._measured_tokens, 1)
+        scaled = scale_step_memory(
+            self._measured,
+            self._static_bytes,
+            token_ratio,
+            safety=self.safety,
+            retained_share=self.retained_share,
+        )
+        every_n, predicted = resolve_policy(scaled, self.context.num_layers, self._budget, self.floor_index)
+        if every_n != 1 and (self._relaxed is None or predicted > self._relaxed.predicted):
+            self._relaxed = _RelaxedMicrobatch(predicted, token_ratio, every_n)
         if every_n == self.every_n_layers:
             return
         apply_checkpointing_policy(model, every_n)
@@ -448,6 +481,8 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
+            if self._measured is not None:
+                self._observe_step_peak(state.global_step)
             return
         reading, self._probe = self._probe.close(), None
         reject_across_ranks(
@@ -465,6 +500,53 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
                 f"{self._measured.peak / gib:.2f} GiB ({self._static_bytes / gib:.2f} GiB before the forward), one "
                 f"layer's activations {self._measured.layer_recompute_bytes / gib:.3f} GiB, budget "
                 f"{self._budget / gib:.2f} GiB."
+            )
+
+    def _observe_step_peak(self, step: int) -> None:
+        """COLLECTIVE after a step that ran some layer unchecked (one all-reduce; ``_relaxed`` is world-uniform)."""
+        relaxed, self._relaxed = self._relaxed, None
+        if relaxed is None:
+            return
+        observed = rank_max([self.reader.peak()])[0]
+        if observed > PEAK_GUARD_FRACTION * self._budget:
+            self._tighten(step, observed, relaxed)
+        elif not self._calibrated:
+            self._calibrate(step, observed, relaxed)
+
+    def _calibrate(self, step: int, observed: int, relaxed: _RelaxedMicrobatch) -> None:
+        unpadded = scale_step_memory(self._measured, self._static_bytes, relaxed.token_ratio, safety=1.0)
+        num_layers = self.context.num_layers
+        self.retained_share = calibrate_retained_share(unpadded, num_layers, relaxed.every_n_layers, observed)
+        self.safety = CALIBRATED_SAFETY
+        self._calibrated = True
+        if is_global_main_process():
+            gib = 2**30
+            layer_bytes = self._measured.layer_recompute_bytes
+            logger.info(
+                f"Token-scaled checkpointing calibrated at step {step} (every_n_layers={relaxed.every_n_layers}): "
+                f"observed peak {observed / gib:.2f} GiB against {relaxed.predicted / gib:.2f} GiB predicted; an "
+                f"unchecked layer keeps {self.retained_share * layer_bytes / gib:.3f} GiB of the "
+                f"{layer_bytes / gib:.3f} GiB its recompute probed (share {self.retained_share:.2f}), priced with "
+                f"{CALIBRATED_SAFETY:.2f}x headroom from here."
+            )
+
+    def _tighten(self, step: int, observed: int, relaxed: _RelaxedMicrobatch) -> None:
+        """Back to the probe's pricing, or, already there, one policy more recompute from here on."""
+        self._calibrated = True
+        if self.retained_share < MAX_RETAINED_SHARE or self.safety < TOKEN_SCALED_SAFETY:
+            self.retained_share, self.safety = MAX_RETAINED_SHARE, TOKEN_SCALED_SAFETY
+            action = "drops its calibration"
+        else:
+            self.floor_index = min(self.floor_index + 1, len(candidate_policies(self.context.num_layers)) - 1)
+            action = (
+                f"floors the policy at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
+            )
+        if is_global_main_process():
+            gib = 2**30
+            logger.warning(
+                f"Token-scaled checkpointing: step {step} (every_n_layers={relaxed.every_n_layers}) peaked at "
+                f"{observed / gib:.2f} GiB, past {PEAK_GUARD_FRACTION:.0%} of the {self._budget / gib:.2f} GiB budget "
+                f"({relaxed.predicted / gib:.2f} GiB predicted), so the plan {action}."
             )
 
 

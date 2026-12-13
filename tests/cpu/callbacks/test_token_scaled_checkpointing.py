@@ -18,13 +18,20 @@ from halo.callbacks.gradient_checkpointing_plan import (
     build_token_scaled_checkpointing_callback,
 )
 from halo.models.gradient_checkpointing_plan import (
+    CALIBRATED_SAFETY,
     DENSE_BUDGET_FRACTION,
+    MAX_RETAINED_SHARE,
+    MIN_RETAINED_SHARE,
+    PEAK_GUARD_FRACTION,
     TOKEN_SCALED_SAFETY,
     PlanContext,
     StepMemory,
+    calibrate_retained_share,
     candidate_policies,
     checkpointed_layer_count,
     plan_layers,
+    predict_peak,
+    resolve_policy,
     scale_step_memory,
 )
 from halo.trainers.grpo.offline import trainer as offline_trainer
@@ -162,11 +169,11 @@ def test_later_micro_batches_switch_on_policy_changes_only_up_and_down_the_ladde
     model = _model()
     _step(callback, model, 1, MEASURED_TOKENS)
     _step(callback, model, 2, MEASURED_TOKENS)
-    expected = []
+    expected = [1]
+    # Uncalibrated until the end of step 5, the first that runs a layer unchecked.
     for step, (tokens, policy) in enumerate(
         [
-            (MEASURED_TOKENS, 0),
-            (MEASURED_TOKENS, 0),
+            (2 * MEASURED_TOKENS, 1),
             (2 * MEASURED_TOKENS, 1),
             (int(1.2 * MEASURED_TOKENS), 4),
             (MEASURED_TOKENS // 2, 0),
@@ -174,11 +181,11 @@ def test_later_micro_batches_switch_on_policy_changes_only_up_and_down_the_ladde
         start=3,
     ):
         _step(callback, model, step, tokens)
-        if not expected or expected[-1] != policy:
+        if expected[-1] != policy:
             expected.append(policy)
         assert callback.every_n_layers == policy
         assert _checkpointed(model) == checkpointed_layer_count(LAYERS, policy)
-    assert applied == expected == [0, 1, 4, 0]
+    assert applied == expected[1:] == [4, 0]
 
 
 def test_every_rank_prices_the_worlds_widest_micro_batch(callback, applied, monkeypatch):
@@ -211,6 +218,155 @@ def test_a_measured_step_with_no_recompute_raises(monkeypatch):
     _step(callback, model, 1, MEASURED_TOKENS)
     with pytest.raises(RuntimeError, match="no checkpointed layer recomputed"):
         _step(callback, model, 2, MEASURED_TOKENS)
+
+
+class _Peaks:
+    """A reader whose step peak the test sets, counting the resets."""
+
+    def __init__(self):
+        self.value = MEASURED.peak
+        self.resets = 0
+        self.reader = MemoryReader(
+            allocated=lambda: STATIC,
+            peak=lambda: self.value,
+            reserved_peak=lambda: MEASURED.reserved_peak,
+            reset_peak=self._reset,
+            non_torch=lambda: 0,
+        )
+
+    def _reset(self) -> None:
+        self.resets += 1
+
+
+@pytest.fixture
+def peaks(monkeypatch) -> _Peaks:
+    monkeypatch.setattr(plan_callback, "StepMemoryProbe", _FakeProbe)
+    return _Peaks()
+
+
+def _measured_callback(peaks: _Peaks, model) -> TokenScaledCheckpointingCallback:
+    callback = TokenScaledCheckpointingCallback(CONTEXT, total_device_bytes=TOTAL_DEVICE_BYTES, reader=peaks.reader)
+    _step(callback, model, 1, MEASURED_TOKENS)
+    _step(callback, model, 2, MEASURED_TOKENS)
+    return callback
+
+
+def _budget() -> int:
+    return int(TOTAL_DEVICE_BYTES * DENSE_BUDGET_FRACTION)
+
+
+def test_the_retained_share_inverts_the_prediction_on_the_unchecked_layers():
+    # Off: 8 unchecked layers, the backward dropping one recompute, so 7 price the 400 bytes above the base.
+    assert calibrate_retained_share(MEASURED, LAYERS, 0, 2400) == pytest.approx(400 / 700)
+    # Every 4th: 2 checkpointed, 6 unchecked.
+    assert calibrate_retained_share(MEASURED, LAYERS, 4, 2300) == pytest.approx(300 / 600)
+    # A checkpointed input is freed by the unchecked layer that keeps it: it adds back per unchecked layer.
+    with_input = StepMemory(2000, 2000, 2000, 100, 10, 2000, 0)
+    assert calibrate_retained_share(with_input, LAYERS, 4, 2300) == pytest.approx((300 + 6 * 10) / 600)
+    # The prediction at the solved share reproduces the observed peak.
+    share = calibrate_retained_share(MEASURED, LAYERS, 4, 2300)
+    assert predict_peak(scale_step_memory(MEASURED, 0, 1.0, safety=1.0, retained_share=share), LAYERS, 4) == 2300
+
+
+@pytest.mark.parametrize(
+    "every_n, observed, share",
+    [
+        (0, MEASURED.peak, MIN_RETAINED_SHARE),
+        (0, 1500, MIN_RETAINED_SHARE),
+        (0, 9000, MAX_RETAINED_SHARE),
+        (1, 2400, 1),
+    ],
+    ids=["at_the_base", "below_the_base", "above_the_probe", "nothing_unchecked"],
+)
+def test_the_retained_share_never_leaves_its_bounds(every_n, observed, share):
+    assert calibrate_retained_share(MEASURED, LAYERS, every_n, observed) == share
+
+
+def test_a_one_layer_model_off_checkpointing_keeps_the_probe():
+    assert calibrate_retained_share(MEASURED, 1, 0, 2050) == MAX_RETAINED_SHARE
+
+
+def test_the_first_relaxed_step_calibrates_and_later_long_steps_relax_further(peaks, applied):
+    model = _model()
+    callback = _measured_callback(peaks, model)
+    peaks.value = 2400
+    _step(callback, model, 3, MEASURED_TOKENS)
+    assert callback.every_n_layers == 0, "the uncalibrated plan relaxes the measured token count fully"
+    assert callback.retained_share == pytest.approx(400 / 700) and callback.safety == CALIBRATED_SAFETY
+    long = int(1.5 * MEASURED_TOKENS)
+    uncalibrated, _ = resolve_policy(scale_step_memory(MEASURED, STATIC, 1.5), LAYERS, _budget())
+    assert uncalibrated == 1, "the probe's pricing checkpoints every layer at 1.5x"
+    peaks.value = 2500
+    _step(callback, model, 4, long)
+    assert callback.every_n_layers == 8 and _checkpointed(model) == checkpointed_layer_count(LAYERS, 8)
+    assert callback.retained_share == pytest.approx(400 / 700), "only the first relaxed step calibrates"
+    assert applied == [0, 8]
+
+
+def test_a_fully_checkpointed_step_reads_no_peak_and_does_not_calibrate(peaks, monkeypatch):
+    model = _model()
+    callback = _measured_callback(peaks, model)
+    reductions = []
+    monkeypatch.setattr(plan_callback, "rank_max", lambda values: reductions.append(list(values)) or list(values))
+    peaks.value = 10**6
+    _step(callback, model, 3, 2 * MEASURED_TOKENS)
+    assert callback.every_n_layers == 1
+    assert reductions == [[2 * MEASURED_TOKENS]], "a step with every layer checkpointed reduced only its token count"
+    assert callback.retained_share == MAX_RETAINED_SHARE and callback.safety == TOKEN_SCALED_SAFETY
+    assert callback.floor_index == 0, "the guard tightens only on a step with a layer unchecked"
+
+
+def test_every_later_step_resets_the_peak(peaks):
+    model = _model()
+    callback = _measured_callback(peaks, model)
+    resets = peaks.resets
+    for step in (3, 4, 5):
+        _step(callback, model, step, MEASURED_TOKENS)
+    assert peaks.resets == resets + 3
+
+
+def test_calibration_reads_the_worlds_highest_peak(peaks, monkeypatch):
+    model = _model()
+    callback = _measured_callback(peaks, model)
+    peer_peak = 2400
+    monkeypatch.setattr(
+        plan_callback,
+        "rank_max",
+        lambda values: [max(values[0], peer_peak) if values[0] > MEASURED_TOKENS else values[0]],
+    )
+    peaks.value = 2050
+    _step(callback, model, 3, MEASURED_TOKENS)
+    assert callback.retained_share == pytest.approx(400 / 700), "a rank calibrates on its peer's higher peak"
+
+
+def test_a_relaxed_peak_past_the_guard_drops_the_calibration_then_raises_the_floor(peaks, applied):
+    model = _model()
+    callback = _measured_callback(peaks, model)
+    peaks.value = 2400
+    _step(callback, model, 3, MEASURED_TOKENS)
+    assert callback.safety == CALIBRATED_SAFETY
+    guard = PEAK_GUARD_FRACTION * _budget()
+    peaks.value = math.floor(guard) + 1
+    _step(callback, model, 4, MEASURED_TOKENS)
+    assert callback.retained_share == MAX_RETAINED_SHARE and callback.safety == TOKEN_SCALED_SAFETY
+    assert callback.floor_index == 0
+    _step(callback, model, 5, MEASURED_TOKENS)
+    assert callback.floor_index == 1, "a second trip, already on the probe's pricing, floors the policy"
+    peaks.value = 2000
+    _step(callback, model, 6, MEASURED_TOKENS // 2)
+    assert callback.every_n_layers == candidate_policies(LAYERS)[1] == 8, "the floor holds on a short step"
+    assert callback.retained_share == MAX_RETAINED_SHARE, "a guarded plan never calibrates down again"
+
+
+def test_a_guard_trip_on_the_first_relaxed_step_floors_without_calibrating(peaks):
+    model = _model()
+    callback = _measured_callback(peaks, model)
+    peaks.value = 4000
+    _step(callback, model, 3, MEASURED_TOKENS)
+    assert callback.floor_index == 1 and callback.safety == TOKEN_SCALED_SAFETY
+    peaks.value = 2000
+    _step(callback, model, 4, MEASURED_TOKENS)
+    assert callback.retained_share == MAX_RETAINED_SHARE and callback.safety == TOKEN_SCALED_SAFETY
 
 
 def _training_config(**kwargs):
