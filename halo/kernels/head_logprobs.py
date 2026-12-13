@@ -28,6 +28,7 @@ def _effective_seq_tile(hidden: torch.Tensor) -> int:
         return _WIDE_SEQ_TILE
     return SEQ_TILE
 
+
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
 

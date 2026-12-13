@@ -40,7 +40,9 @@ def restore_muse_glimmer_forwards():
 def test_apply_muse_glimmer_patches_is_idempotent_and_honors_opt_out(monkeypatch, restore_muse_glimmer_forwards):
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FUSED_OPS", "0")
     mg_patches.apply_muse_glimmer_patches()
-    assert modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward is mg_patches.UPSTREAM_CENTERED_RMS_NORM_FORWARD
+    assert (
+        modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward is mg_patches.UPSTREAM_CENTERED_RMS_NORM_FORWARD
+    )
 
     monkeypatch.setenv("HALO_MUSE_GLIMMER_FUSED_OPS", "1")
     mg_patches.apply_muse_glimmer_patches()

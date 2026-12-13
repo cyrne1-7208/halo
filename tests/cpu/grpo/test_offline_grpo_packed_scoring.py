@@ -238,9 +238,7 @@ def test_hopper_offline_grpo_defaults_to_loader_flash_choice_for_text_runs(monke
     model_args = SimpleNamespace(attn_implementation=None)
     monkeypatch.setattr(model_setup, "preferred_flash_impl", lambda: "flash_attention_3")
     assert (
-        model_setup.default_offline_grpo_attn_implementation(
-            model_args, sinks_reset=True, checkpoint_config=cfg
-        )
+        model_setup.default_offline_grpo_attn_implementation(model_args, sinks_reset=True, checkpoint_config=cfg)
         is None
     )
     assert (
@@ -251,9 +249,7 @@ def test_hopper_offline_grpo_defaults_to_loader_flash_choice_for_text_runs(monke
     )
     monkeypatch.setenv("HALO_OFFLINE_GRPO_PACKED", "0")
     assert (
-        model_setup.default_offline_grpo_attn_implementation(
-            model_args, sinks_reset=True, checkpoint_config=cfg
-        )
+        model_setup.default_offline_grpo_attn_implementation(model_args, sinks_reset=True, checkpoint_config=cfg)
         == "sdpa"
     )
 
