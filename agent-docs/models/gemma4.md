@@ -27,24 +27,13 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
   run on the caller's stream; the two meet at the sum. The ops are created in upstream's order, so the forward and the
   gradients are upstream's bit for bit. Autograd runs each backward op on its forward op's stream, so the dense
   backward overlaps the expert backward too, and the gradient into the layer's input brings the side stream back
-  before FSDP2 reduces or reshards the layer. CUDA only; `HALO_GEMMA4_OVERLAP_MLP_MOE=0` runs the branches one
-  after the other, and with `HALO_GEMMA4_FUSED_NORMS=0` as well upstream's layer stays.
+  before FSDP2 reduces or reshards the layer. CUDA only; `HALO_GEMMA4_OVERLAP_MLP_MOE=0` keeps upstream's layer.
 - `Gemma4TextRouter.forward` reads `per_expert_scale[top_k_index]` through a gather whose backward scatters each
   row into its own row of experts and sums the rows in fp32. Advanced indexing's backward sorts every selection and
   sums each expert's run in one warp. Both sum in fp32 and round once, in different orders, so the scale's gradient
   can differ from upstream's in the last bit.
 
 `tests/cpu/models/test_gemma4_patches.py` holds both to the upstream forwards.
-
-### Fused norms
-
-The patched layer and router run their norms on `halo/kernels/rms_norm.py` (`HALO_GEMMA4_FUSED_NORMS`, on by default). Each kernel computes Gemma 4's `Gemma4RMSNorm`: `x · pow(mean(x²) + eps, −0.5)` in fp32, times `weight` (not `1 + weight`) where the norm has one, cast once to the activations' dtype. The router's norm has no weight.
-
-- `post_attention_layernorm` and its residual add run as one kernel.
-- `post_feedforward_layernorm` runs as one kernel with the dense-plus-routed sum before it and the residual add after it. The sum and the norm round to the activations' dtype as the eager ops do.
-- The backward writes `dx` and one fp32 weight-gradient partial per program, and a column sum reduces the partials. It uses no atomics, so runs repeat bit for bit.
-
-The attention's `q_norm`, `k_norm` and `v_norm` keep their module forwards, the Liger spec's `F.rms_norm` ([EP layer](#ep-layer)). A call fuses only on a plain CUDA tensor with no forward hook on the norm, and a plain or absent weight (FSDP2's unsharded one, not a DTensor). The load warms every layout of the model's norms (`warm_gemma4_norms`), in the dtype of the layer's weights. A call on a layout the load did not warm runs the module and logs once. The kernels round differently from `F.rms_norm` (`rsqrt` against `pow`), so the loss can move in the last bits. `tests/cpu/kernels/test_rms_norm.py` checks the kernels against the eager form under Triton's interpreter. `tests/gpu/kernels/test_rms_norm.py` checks them against fp64, counts compiles across row counts and logs their time beside `F.rms_norm`.
 
 ### Precision flags
 
