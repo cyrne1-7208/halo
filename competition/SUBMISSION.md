@@ -5,10 +5,10 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: opt-gpt-oss
-- Model: unsloth/gpt-oss-20b-BF16
-- Category (optimization tracks): async-rl
-- Reference row (optimization tracks): gpt-oss-20b-online-grpo-ep2
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category (optimization tracks): other
+- Reference row (optimization tracks): gemma4-26b-a4b-offline-grpo-ep8
 - Best-use tracks: none
 - Team lead: @cyrne1-7208
 - Branch of the public fork that holds the final code: work
