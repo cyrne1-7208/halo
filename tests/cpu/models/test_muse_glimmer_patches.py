@@ -168,9 +168,7 @@ def _fsdp2_isolated_vision_worker(rank: int, use_gc: bool) -> None:
     fsdp_mod.reject_unfinished_fsdp2_backward(groups)
     # Active ZeRO-2 unsharded bytes must cover text+head params and exclude isolated unused media modules.
     zero2_bytes = _fsdp_zero2_unsharded_bytes(model)
-    expected_text_bytes = sum(
-        p.numel() * p.dtype.itemsize for p in model.parameters() if p.grad is not None
-    )
+    expected_text_bytes = sum(p.numel() * p.dtype.itemsize for p in model.parameters() if p.grad is not None)
     assert zero2_bytes == expected_text_bytes and zero2_bytes > 0
     for attr in ("vision_tower", "vision_adapter", "vision_projection"):
         sub = getattr(model.model, attr)
