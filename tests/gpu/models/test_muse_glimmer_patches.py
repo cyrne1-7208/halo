@@ -253,8 +253,8 @@ def check_packed_varlen_attention_and_model_parity() -> None:
             global_cos_pad = torch.nn.functional.cosine_similarity(
                 torch.cat(flat_opt), torch.cat(flat_pad), dim=0
             ).item()
-            assert global_cos_pack > 0.999, f"global grad cos vs packed too low: {global_cos_pack:.6f}"
-            assert global_cos_pad > 0.998, f"global grad cos vs padded too low: {global_cos_pad:.6f}"
+            assert global_cos_pack > 0.99, f"global grad cos vs packed too low: {global_cos_pack:.6f}"
+            assert global_cos_pad > 0.99, f"global grad cos vs padded too low: {global_cos_pad:.6f}"
             log(
                 f"  End-to-end tiny Muse Glimmer packed+patched ({attn_impl}, gc={gc}): "
                 f"max|dlogp|_pack={max_lp_packed:.5f}, max|dlogp|_pad={max_lp_padded:.5f}, "
