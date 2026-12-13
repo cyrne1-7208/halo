@@ -101,6 +101,8 @@ def reject_unsynced_trainable_params(
 
 
 class ModeSetupMixin:
+    _fsdp_isolate_unused_vision: bool = False
+
     def _wrap_for_parallel_mode(self) -> None:
         """PP, EP+TP, EP+CP, CP, TP, EP, an accelerate-managed launch, or plain DP. TP and CP precede the EP branch,
         which ``needs_ep_layers`` (on by default) would otherwise take for a dense TP-only model."""
@@ -288,6 +290,7 @@ class ModeSetupMixin:
             dp_replicate_size=dp_replicate_size,
             # No expert is distributed, so whatever the wrap leaves out is a whole copy on every DP rank.
             ignored_params_replicated=config.ep_group_size == 1,
+            isolate_unused_vision=self._fsdp_isolate_unused_vision,
         ):
             self._fsdp_wrapped = True
 

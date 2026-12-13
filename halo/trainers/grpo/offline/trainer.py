@@ -35,6 +35,11 @@ from transformers import (
 )
 from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 
+from halo.callbacks.gradient_checkpointing_plan import (
+    GradientCheckpointingPlanCallback,
+    TokenScaledCheckpointingCallback,
+    build_token_scaled_checkpointing_callback,
+)
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
@@ -46,6 +51,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -53,6 +59,7 @@ from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
+from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -71,6 +78,7 @@ from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
+    packed_scoring_refusal,
     reject_encoder_decoder,
     reject_image_batches_cut_per_row,
     reject_offline_cp_options,
@@ -110,6 +118,7 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
+    _token_scaled_checkpointing: TokenScaledCheckpointingCallback | None = None
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -197,6 +206,7 @@ class OfflineGRPOTrainer(
             model=model,
         )
         model = dist_kwargs.pop("model")
+        self._configure_packed_scoring(model, parallelism_config, is_vlm=is_vlm)
         if parallelism_config.is_cp_mode:
             data_collator = OfflineGRPOCPDataCollatorWithPadding(
                 pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size
@@ -246,7 +256,7 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
-        self._finish_offline_init(train_dataset, eval_dataset)
+        self._finish_offline_init(train_dataset, eval_dataset, is_vlm=is_vlm)
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
@@ -302,17 +312,37 @@ class OfflineGRPOTrainer(
             logger.info("No min_log_prob clipping enabled")
         return callbacks
 
-    def _finish_offline_init(self, train_dataset, eval_dataset) -> None:
+    def _finish_offline_init(self, train_dataset, eval_dataset, *, is_vlm: bool) -> None:
         """Post-``Trainer`` setup, ending in the run-start reference sweep."""
+        token_scaled_checkpointing = env_flag("HALO_OFFLINE_GRPO_SELECTIVE_GC", True)
+        self._fsdp_isolate_unused_vision = not is_vlm
+        # Ahead of every collective either setting adds or skips.
+        reject_divergent_settings(
+            {
+                "packed_scoring": self._packs_microbatches,
+                "token_scaled_checkpointing": token_scaled_checkpointing,
+                "isolate_unused_vision": self._fsdp_isolate_unused_vision and env_flag("HALO_FSDP_ISOLATE_VISION", True),
+                "fsdp_forward_prefetch": env_flag("HALO_FSDP_FORWARD_PREFETCH", True),
+            },
+            "Offline GRPO's packed scoring, token-scaled checkpointing and FSDP2 tuning",
+            "Set HALO_OFFLINE_GRPO_PACKED, HALO_OFFLINE_GRPO_SELECTIVE_GC, HALO_FSDP_ISOLATE_VISION and "
+            "HALO_FSDP_FORWARD_PREFETCH identically on every rank.",
+        )
         self.model.add_model_tags(self._tag_names)
         if self.ref_model is not None:
             place_and_freeze(self.ref_model, self.model)
             if not self._precompute_reference:
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
+        # Capture before _configure_distributed_modes: _install_ep_gradient_checkpointing enables scoped GC on the
+        # wrapped modules and then clears args.gradient_checkpointing so HF Trainer does not reinstall bare GC.
+        gc_enabled = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        self._warm_packed_scoring()
+        if token_scaled_checkpointing:
+            self._configure_token_scaled_checkpointing(is_vlm=is_vlm, gradient_checkpointing_enabled=gc_enabled)
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -320,6 +350,75 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _configure_packed_scoring(self, model, parallelism_config, *, is_vlm: bool) -> None:
+        """Score each training micro-batch as one flattened varlen row through the chunked head, where
+        :func:`packed_scoring_refusal` finds nothing against it and the head resolves. Pure local computation, so every
+        rank reaches the same verdict where the environment agrees."""
+        refusal = packed_scoring_refusal(model, parallelism_config, is_vlm=is_vlm)
+        if refusal is None:
+            try:
+                self._resolve_output_embedding(model)
+            except (TypeError, ValueError) as exc:
+                refusal = f"the chunked head cannot reproduce its output embedding ({exc})"
+        self._packs_microbatches = refusal is None
+        self._use_chunked_grpo_logprobs |= self._packs_microbatches
+        if is_global_main_process():
+            if refusal is None:
+                logger.info(
+                    "Offline GRPO scores each training micro-batch as one packed varlen row through the chunked head "
+                    "(HALO_OFFLINE_GRPO_PACKED=0 restores the padded forward)."
+                )
+            else:
+                logger.info(f"Offline GRPO keeps padded micro-batches: {refusal}.")
+
+    def _warm_packed_scoring(self) -> None:
+        """COLLECTIVE. A two-document packed forward and backward, so the varlen attention and the chunked head's tiles
+        compile and load here, on every rank, and not between a MoE dispatch and its combine in the first step."""
+        if not (self._packs_microbatches and torch.cuda.is_available()):
+            return
+        keep = 4
+        ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
+        mask = torch.ones_like(ids)
+        self._warm_scoring_forward(lambda model: self._get_per_token_logps(model, ids, mask, keep, {}))
+
+    def _configure_token_scaled_checkpointing(
+        self, *, is_vlm: bool, gradient_checkpointing_enabled: bool | None = None
+    ) -> None:
+        """Hand the layer policy to :class:`TokenScaledCheckpointingCallback`, unless the run checkpoints nothing or
+        sets its own plan (``gradient_checkpointing_plan: auto``; an explicit ``every_n_layers`` the builder refuses).
+        COLLECTIVE where the builder builds."""
+        gc_enabled = (
+            bool(self.args.gradient_checkpointing)
+            if gradient_checkpointing_enabled is None
+            else gradient_checkpointing_enabled
+        )
+        if not gc_enabled:
+            return
+        if any(
+            isinstance(callback, GradientCheckpointingPlanCallback) for callback in self.callback_handler.callbacks
+        ):
+            return
+        callback = build_token_scaled_checkpointing_callback(
+            self.args,
+            self.accelerator.unwrap_model(self.model),
+            self.parallelism_config,
+            type(self),
+            multimodal_rows=is_vlm,
+            gradient_checkpointing=gc_enabled,
+        )
+        if callback is not None:
+            self.add_callback(callback)
+            self._token_scaled_checkpointing = callback
+
+    def _microbatch_tokens(self, inputs: dict[str, torch.Tensor]) -> int:
+        """The tokens a training micro-batch forwards on this rank: its real ones when packed (one host read), else its
+        padded grid."""
+        if self.parallelism_config.is_cp_mode:
+            return inputs["input_ids"].numel()
+        if self._packs_microbatches:
+            return int(inputs["prompt_attention_mask"].sum() + inputs["completion_attention_mask"].sum())
+        return inputs["prompt_input_ids"].numel() + inputs["completion_input_ids"].numel()
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -357,6 +456,8 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
+        if self._token_scaled_checkpointing is not None:
+            self._token_scaled_checkpointing.observe_microbatch(model, self._microbatch_tokens(inputs))
         return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):

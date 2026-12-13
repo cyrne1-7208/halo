@@ -694,6 +694,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_muse_glimmer_patches.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=300),
     "models/test_qwen4_frozen_copy_logits.py": TestSpec(
         nproc=1, markers=("gpu", "full", "1gpu", "moe", *_family_markers(("qwen4_moe_text",))), timeout=600
     ),

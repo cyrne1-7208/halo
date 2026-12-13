@@ -33,7 +33,7 @@ from halo.models.segment_markers import segment_markers_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
-from halo.trainers.grpo.packed_forward import build_packed_rows
+from halo.trainers.grpo.packed_forward import build_packed_rows, packed_attention_mask, supports_varlen_rows
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 
@@ -426,7 +426,10 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        config = unwrapped_model.config
+        rows = build_packed_rows(
+            input_ids, spans, widths, segment_markers_for(config), varlen=supports_varlen_rows(config)
+        )
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
@@ -442,7 +445,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         backbone = hidden_state_backbone(unwrapped_model)
         hidden = backbone(
             input_ids=rows.input_ids,
-            attention_mask=None,
+            attention_mask=packed_attention_mask(unwrapped_model, rows),
             position_ids=rows.position_ids,
             use_cache=False,
             **rows.kwargs,

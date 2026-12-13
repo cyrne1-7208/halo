@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -31,6 +32,7 @@ from halo.models.introspection.module_tree import (
     backbone_with_layers,
     decoder_layers,
     input_embedding_backbone,
+    media_module_names,
 )
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -323,6 +325,48 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _configure_unit_prefetch(unit_heads: list[nn.Module], *, reshard_after_forward: bool) -> None:
+    """Overlap each decoder shard unit's AllGather with the preceding unit's compute."""
+    if len(unit_heads) < 2 or not env_flag("HALO_FSDP_FORWARD_PREFETCH", True):
+        return
+    for current, nxt in zip(unit_heads[:-1], unit_heads[1:], strict=True):
+        if isinstance(current, FSDPModule) and isinstance(nxt, FSDPModule):
+            current.set_modules_to_forward_prefetch([nxt])
+            if reshard_after_forward:
+                nxt.set_modules_to_backward_prefetch([current])
+
+
+def _isolate_media_modules(
+    model: nn.Module,
+    underlying_model: nn.Module,
+    shard_fn,
+    left_out_fn,
+    root_reserved: "IdentityParamSet",
+) -> tuple[int, list[str]]:
+    """Place each unused vision/audio tower or projector in its own ``fully_shard`` group before the embedding backbone
+    wraps, so a text-only run never AllGathers or holds unsharded gigabytes of uncalled media weights in HBM."""
+    sharded = 0
+    isolated: list[str] = []
+    for name in media_module_names(model):
+        module = model.get_submodule(name)
+        if (
+            isinstance(module, FSDPModule)
+            or module is underlying_model
+            or any(sub is underlying_model for sub in module.modules())
+        ):
+            continue
+        scoped = left_out_fn((module,), root_reserved)
+        if not any(p not in scoped for p in module.parameters()):
+            continue
+        splits = _uniform_dtype_split(module, scoped)
+        for sub in splits:
+            shard_fn(sub, reserved=root_reserved)
+        shard_fn(module, reserved=root_reserved)
+        sharded += 1 + len(splits)
+        isolated.append(name)
+    return sharded, isolated
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -331,6 +375,7 @@ def apply_fsdp2_per_layer(
     ignored_params: "IdentityParamSet",
     *,
     layers_per_unit: int | None = None,
+    isolate_unused_vision: bool = False,
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
@@ -368,6 +413,7 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    isolated_media: list[str] = []
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -376,10 +422,13 @@ def apply_fsdp2_per_layer(
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        trunk_calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        units = _layer_units(trunk, splits, left_out, per_unit, trunk_calls)
+        trunk_unit_count = len(units)
         if head is not None:
             units.append([len(trunk)])
-        for unit in units:
+        trunk_unit_heads: list[nn.Module] = []
+        for unit_idx, unit in enumerate(units):
             unit_layers = [layers[index] for index in unit]
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
@@ -392,6 +441,20 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+            if unit_idx < trunk_unit_count:
+                trunk_unit_heads.append(unit_layers[0])
+        if all(calls == 1 for calls in trunk_calls):
+            _configure_unit_prefetch(trunk_unit_heads, reshard_after_forward=reshard_after_forward)
+        if isolate_unused_vision and env_flag("HALO_FSDP_ISOLATE_VISION", True):
+            media_sharded, isolated_media = _isolate_media_modules(
+                model, underlying_model, _shard, _left_out, root_reserved
+            )
+            sharded += media_sharded
+            if isolated_media and is_global_main_process():
+                logger.info(
+                    f"    - Isolated {len(isolated_media)} unused media submodule(s) into separate FSDP2 group(s): "
+                    f"{isolated_media}"
+                )
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -405,7 +468,7 @@ def apply_fsdp2_per_layer(
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
-    if config_declares_multimodality(getattr(model, "config", None)):
+    if config_declares_multimodality(getattr(model, "config", None)) and not isolated_media:
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
     return sharded
@@ -420,6 +483,7 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    isolate_unused_vision: bool = False,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -445,6 +509,7 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        isolate_unused_vision=isolate_unused_vision,
     )
 
     if is_global_main_process():
@@ -506,6 +571,7 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    isolate_unused_vision: bool = False,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
@@ -531,6 +597,7 @@ def apply_fsdp2_for_dp(
         ),
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        isolate_unused_vision=isolate_unused_vision,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
@@ -573,6 +640,7 @@ def apply_fsdp2_for_tp(
         topology=f"DP×TP {dp_size}×{device_mesh[MeshDim.TP].size()}",
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        isolate_unused_vision=isolate_unused_vision,
     )
     return True
 

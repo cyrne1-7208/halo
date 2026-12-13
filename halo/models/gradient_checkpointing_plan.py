@@ -3,7 +3,8 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -18,6 +19,15 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Headroom on a token-scaled prediction: the measured step's activations are priced this much above their token share.
+TOKEN_SCALED_SAFETY = 1.2
+# The headroom once a relaxed step's observed peak has calibrated what an unchecked layer keeps.
+CALIBRATED_SAFETY = 1.1
+# Bounds on the calibrated share of a layer's probed recompute delta an unchecked layer keeps allocated.
+MIN_RETAINED_SHARE = 0.35
+MAX_RETAINED_SHARE = 1.0
+# Budget share an observed relaxed peak may reach before the token-scaled plan tightens.
+PEAK_GUARD_FRACTION = 0.92
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -162,6 +172,50 @@ def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_i
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
+def scale_step_memory(
+    step: StepMemory,
+    static_bytes: int,
+    token_ratio: float,
+    *,
+    safety: float = TOKEN_SCALED_SAFETY,
+    retained_share: float = MAX_RETAINED_SHARE,
+) -> StepMemory:
+    """``step`` priced for ``token_ratio`` times its tokens, with ``safety`` headroom: a layer's recompute, cut to the
+    ``retained_share`` an unchecked layer keeps, grows by the ratio, its checkpointed input by the ratio without
+    headroom (a larger input shrinks the prediction), and each peak's share above ``static_bytes`` (allocated before the
+    forward) by the ratio floored at 1, since the gradients that share holds do not shrink with fewer tokens."""
+    peak_factor = safety * max(token_ratio, 1.0)
+
+    def peak(value: int) -> int:
+        return static_bytes + math.ceil(max(value - static_bytes, 0) * peak_factor)
+
+    return replace(
+        step,
+        peak=peak(step.peak),
+        head_phase_peak=peak(step.head_phase_peak),
+        backward_peak=peak(step.backward_peak),
+        layer_recompute_bytes=math.ceil(step.layer_recompute_bytes * retained_share * token_ratio * safety),
+        layer_input_bytes=math.floor(step.layer_input_bytes * token_ratio),
+    )
+
+
+def calibrate_retained_share(step: StepMemory, num_layers: int, every_n_layers: int, observed_peak: int) -> float:
+    """The share of ``step.layer_recompute_bytes`` an unchecked layer keeps, solved from ``observed_peak``, the peak of
+    a step run under ``every_n_layers`` and ``step`` priced for its tokens without headroom, inverting
+    :func:`predict_peak` on its activation phase. Clamped to [:data:`MIN_RETAINED_SHARE`, :data:`MAX_RETAINED_SHARE`]:
+    the probed delta holds the recompute's transient workspace too, which no two layers hold at once, so it bounds the
+    share from above. :data:`MAX_RETAINED_SHARE` when no layer was unchecked."""
+    unchecked = num_layers - checkpointed_layer_count(num_layers, every_n_layers)
+    # With no layer checkpointed the backward also drops one recompute; the smaller divisor errs high.
+    priced_layers = unchecked - (1 if unchecked == num_layers else 0)
+    if priced_layers <= 0 or step.layer_recompute_bytes <= 0:
+        return MAX_RETAINED_SHARE
+    activation_base = max(step.head_phase_peak, step.backward_peak)
+    retained = observed_peak - activation_base + unchecked * step.layer_input_bytes
+    share = retained / (priced_layers * step.layer_recompute_bytes)
+    return min(max(share, MIN_RETAINED_SHARE), MAX_RETAINED_SHARE)
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
