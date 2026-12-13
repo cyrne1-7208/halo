@@ -192,9 +192,12 @@ def test_every_rank_prices_the_worlds_widest_micro_batch(callback, applied, monk
     _step(callback, model, 1, 1)
     _step(callback, model, 2, 1)
     assert callback._measured_tokens == MEASURED_TOKENS, "the measured step records the world's widest micro-batch"
-    peer_tokens["value"] = 2 * MEASURED_TOKENS
     _step(callback, model, 3, 1)
-    assert applied == [1], "a short local micro-batch must still take the policy a peer's long one needs"
+    assert callback.every_n_layers == 0 and applied == [0]
+    peer_tokens["value"] = 2 * MEASURED_TOKENS
+    _step(callback, model, 4, 1)
+    assert callback.every_n_layers == 1
+    assert applied == [0, 1], "a short local micro-batch must still take the policy a peer's long one needs"
 
 
 def test_a_measured_step_with_no_recompute_raises(monkeypatch):
