@@ -26,7 +26,7 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
-from halo.models.shared_prefix import SharedPrefixLayout, shared_prefix_global_score_bytes
+from halo.models.prefix_fork import SharedPrefixLayout, shared_prefix_global_score_bytes
 
 logger = logging.getLogger(__name__)
 

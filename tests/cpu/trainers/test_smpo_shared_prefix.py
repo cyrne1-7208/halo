@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.models.attention import sdpa_flex_sliding as sfs
-from halo.models.shared_prefix import build_shared_prefix_layout, shared_prefix_global_score_bytes
+from halo.models.prefix_fork import build_shared_prefix_layout, shared_prefix_global_score_bytes
 
 
 def test_build_shared_prefix_layout_rejects_empty_segments():
@@ -77,3 +77,7 @@ def test_shared_prefix_matmul_global_matches_separate_causal_sdpa_forward_and_ba
     assert torch.allclose(q.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(k.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(v.grad, v_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

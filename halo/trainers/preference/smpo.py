@@ -66,6 +66,7 @@ from halo.models.attention.selection import (
 from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.prefix_fork import build_shared_prefix_layout, shared_prefix_global_score_bytes
 from halo.models.segment_markers import (
     SegmentMarkers,
     document_ids,
@@ -74,7 +75,6 @@ from halo.models.segment_markers import (
     segment_marker_kwargs,
     segment_markers_for,
 )
-from halo.models.shared_prefix import build_shared_prefix_layout, shared_prefix_global_score_bytes
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator

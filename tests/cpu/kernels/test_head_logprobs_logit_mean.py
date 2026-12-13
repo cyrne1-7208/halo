@@ -95,3 +95,7 @@ def test_chunked_head_logit_mean_matches_reference_and_preserves_gradients(softc
             assert got is None
         else:
             assert torch.allclose(got, want, atol=1e-6, rtol=1e-6)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
