@@ -104,6 +104,10 @@ DeepSeek-V4 and the towers that scale queries by position (Mistral 4, Ministral 
 
 The default path materializes `[B, T_completion, vocab]` logits, the memory peak on wide vocabularies with long completions (twice per micro-batch where the reference is scored live). `use_chunked_grpo_logprobs: true` computes the same log-probs from `last_hidden_state` with a vocab-chunked softmax. CP always takes this path, as do the [row-position families](#row-positions). Limits: [Chunked log-probs](../async-grpo/performance.md#chunked-log-probs).
 
+### Packed micro-batches
+
+Off CP and PP, on text rows, the training forwards score each micro-batch as one flattened `[1, N]` row of its real tokens, positions restarting per row, through the chunked head (`HALO_OFFLINE_GRPO_PACKED`, on by default; `use_chunked_grpo_logprobs` is turned on with it). The attention must keep documents apart on the `cu_seq_lens` set alone: a flash kernel, or `sdpa_flex_sliding` with `HALO_FLEX_SLIDING_VARLEN` on, where a backbone keying its masks by layer type (Gemma 4) takes `None` for each, so no `[N, N]` mask is built. A family whose attention reads row positions, whose linear attention or compressed KV no marker reaches, or whose live sinks no varlen kernel carries keeps the padded path, as does a head the chunked projection cannot reproduce. The collator, sampler and batch digests do not change, and evaluation keeps the per-row path. Log-probs come out in fp32, where the full-logits path keeps the logits' dtype (bf16 log-softmax), so a bf16 run's loss moves at that rounding against `HALO_OFFLINE_GRPO_PACKED=0`.
+
 ### MoE balancing
 
 `moe_balancing: aux_loss` warns and does nothing (a policy-gradient loss adds no router aux term), or raises at construction with `output_router_logits` on and a positive `router_aux_loss_coef`. `bias_update` works on a family whose bias exports ([Callbacks](../callbacks.md#balancingbiascallback)). The recipes set `none`.

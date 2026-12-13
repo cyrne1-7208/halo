@@ -138,6 +138,10 @@ The contract is checked on the enabled tree, not the class declaration: a rename
 
 On 8× B300 (1.2.0), packed dense SFT at s8192 resolves to no checkpointing and runs 25.5% faster than full checkpointing; packed dense SFT at s32768 and Qwen3.5-35B-A3B ep8 match the best fixed policy within 0.4%.
 
+### TokenScaledCheckpointingCallback
+
+Offline GRPO with `gradient_checkpointing: true` takes this plan by default (`HALO_OFFLINE_GRPO_SELECTIVE_GC`), unless `gradient_checkpointing_plan: auto` or an explicit `every_n_layers` sets the policy, or a [refusal](#gradientcheckpointingplancallback) other than unpacked rows holds. Steps 1 and 2 run fully checkpointed and step 2 is measured with the same probe; before every later micro-batch the world's widest token count (real tokens when [packed](grpo/offline.md#packed-micro-batches), else the padded grid) scales the measured layer activations linearly, with 1.2× headroom (`TOKEN_SCALED_SAFETY`), and each peak's share above the pre-forward allocation by the same ratio floored at 1, and the least-recompute policy that fits the budget is applied on a change. Every input is world-reduced, so every rank switches at the same micro-batch. No record is written.
+
 ### VariableSchedulerCallback
 
 Schedules any numeric attribute on the model over training (`halo/callbacks/variable_scheduler.py`): `min_log_prob` for offline GRPO, `target_margin` for SMPO.

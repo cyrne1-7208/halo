@@ -3,7 +3,8 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -18,6 +19,8 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Headroom on a token-scaled prediction: the measured step's activations are priced this much above their token share.
+TOKEN_SCALED_SAFETY = 1.2
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -162,6 +165,26 @@ def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_i
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
+def scale_step_memory(step: StepMemory, static_bytes: int, token_ratio: float) -> StepMemory:
+    """``step`` priced for ``token_ratio`` times its tokens, with :data:`TOKEN_SCALED_SAFETY` headroom: a layer's
+    recompute grows by the ratio, its checkpointed input by the ratio without headroom (a larger input shrinks the
+    prediction), and each peak's share above ``static_bytes`` (allocated before the forward) by the ratio floored at 1,
+    since the gradients that share holds do not shrink with fewer tokens."""
+    peak_factor = TOKEN_SCALED_SAFETY * max(token_ratio, 1.0)
+
+    def peak(value: int) -> int:
+        return static_bytes + math.ceil(max(value - static_bytes, 0) * peak_factor)
+
+    return replace(
+        step,
+        peak=peak(step.peak),
+        head_phase_peak=peak(step.head_phase_peak),
+        backward_peak=peak(step.backward_peak),
+        layer_recompute_bytes=math.ceil(step.layer_recompute_bytes * token_ratio * TOKEN_SCALED_SAFETY),
+        layer_input_bytes=math.floor(step.layer_input_bytes * token_ratio),
+    )
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:

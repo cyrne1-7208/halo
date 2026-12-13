@@ -1,5 +1,6 @@
 """``gradient_checkpointing_plan: auto``: measure one fully checkpointed step, agree a lighter policy across the world,
-apply it from the next step, and record it in ``output_dir``, whose unfinished plan floors the next run's."""
+apply it from the next step, and record it in ``output_dir``, whose unfinished plan floors the next run's. The
+token-scaled plan re-prices that step before every later micro-batch, for rows that vary in token count."""
 
 from __future__ import annotations
 
@@ -32,8 +33,10 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
+    scale_step_memory,
 )
 from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
@@ -385,3 +388,97 @@ def build_gradient_checkpointing_plan_callback(
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+
+
+class TokenScaledCheckpointingCallback(TrainerCallback):
+    """Measure this process's step :data:`MEASURE_STEP` fully checkpointed, then before every later micro-batch take
+    the least-recompute policy whose prediction, scaled from the measured step by the world's widest micro-batch token
+    count, fits the budget. Every input is world-reduced, so every rank switches at the same micro-batch to the same
+    policy, as FSDP2's gathers and DeepEP's dispatches in a recompute require. :meth:`observe_microbatch` runs before
+    each training forward."""
+
+    def __init__(self, context: PlanContext, *, total_device_bytes: int, reader: MemoryReader = CUDA_MEMORY):
+        self.context = context
+        self.total_device_bytes = total_device_bytes
+        self.reader = reader
+        self.every_n_layers = 1
+        self._steps_begun = 0
+        self._probe: StepMemoryProbe | None = None
+        self._static_bytes = 0
+        self._measured_tokens = 0
+        self._measured: StepMemory | None = None
+        self._budget = 0
+
+    def on_step_begin(self, args, state, control, model=None, **kwargs):
+        self._steps_begun += 1
+        if self._steps_begun == MEASURE_STEP:
+            self._static_bytes = self.reader.allocated()
+            self._probe = StepMemoryProbe(model, self.reader)
+
+    def observe_microbatch(self, model, local_tokens: int) -> None:
+        """COLLECTIVE from the measured step on (one all-reduce): record the measured step's widest micro-batch, then
+        set the policy each later one fits, moving the layer flags only on a change."""
+        if self._steps_begun < MEASURE_STEP:
+            return
+        world_tokens = rank_max([local_tokens])[0]
+        if self._measured is None:
+            self._measured_tokens = max(self._measured_tokens, world_tokens)
+            return
+        scaled = scale_step_memory(self._measured, self._static_bytes, world_tokens / max(self._measured_tokens, 1))
+        every_n, predicted = resolve_policy(scaled, self.context.num_layers, self._budget)
+        if every_n == self.every_n_layers:
+            return
+        apply_checkpointing_policy(model, every_n)
+        if is_global_main_process():
+            gib = 2**30
+            logger.info(
+                f"Token-scaled checkpointing: every_n_layers {self.every_n_layers} -> {every_n} (0 = off) for "
+                f"{world_tokens} tokens ({self._measured_tokens} measured), predicted peak {predicted / gib:.2f} GiB "
+                f"against a {self._budget / gib:.2f} GiB budget."
+            )
+        self.every_n_layers = every_n
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        if self._probe is not None:
+            self._probe.mark_backward_end()
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if self._probe is None:
+            return
+        reading, self._probe = self._probe.close(), None
+        reject_across_ranks(
+            None if reading is not None else "no checkpointed layer recomputed in the measured step",
+            "The token-scaled checkpointing plan's measurement",
+        )
+        self._measured = step_memory_across_ranks(reading)
+        # The world MIN: the larger each peak's share above it, the more a micro-batch's tokens move the prediction.
+        self._static_bytes = rank_min([self._static_bytes])[0]
+        self._budget = plan_budget_bytes(self._measured, self.total_device_bytes, self.context.ep_group_size)
+        if is_global_main_process():
+            gib = 2**30
+            logger.info(
+                f"Token-scaled checkpointing measured step {state.global_step} at {self._measured_tokens} tokens: peak "
+                f"{self._measured.peak / gib:.2f} GiB ({self._static_bytes / gib:.2f} GiB before the forward), one "
+                f"layer's activations {self._measured.layer_recompute_bytes / gib:.3f} GiB, budget "
+                f"{self._budget / gib:.2f} GiB."
+            )
+
+
+def build_token_scaled_checkpointing_callback(
+    training_config, model, parallelism_config: ParallelismConfig, trainer_cls: type, *, multimodal_rows: bool
+) -> TokenScaledCheckpointingCallback | None:
+    """COLLECTIVE where it builds the callback: ``None`` off CUDA or where :func:`refusal_reasons` refuses the run (its
+    rule on unpacked rows aside, as each micro-batch is priced by its own token count); else the callback, budgeted on
+    the world's smallest device. Reads config and module facts only, so every rank reaches the same verdict."""
+    if not torch.cuda.is_available():
+        return None
+    context = build_plan_context(
+        training_config, model, parallelism_config, trainer_cls, packed_rows=True, multimodal_rows=multimodal_rows
+    )
+    reasons = refusal_reasons(context)
+    if reasons:
+        if is_global_main_process():
+            logger.info(f"Token-scaled checkpointing is off for this run: {'; '.join(reasons)}.")
+        return None
+    total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
+    return TokenScaledCheckpointingCallback(context, total_device_bytes=total_device_bytes)

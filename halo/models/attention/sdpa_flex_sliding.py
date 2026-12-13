@@ -1,8 +1,10 @@
-"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: maskless packed rows on varlen kernels, masked causal layers on compiled
+FlexAttention, wide-head global layers on matmul attention or mem-efficient attention per document; the rest on
+``sdpa``."""
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
@@ -20,6 +22,7 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -372,6 +375,88 @@ def _varlen_causal_attention(
     return out.view(batch, seq, heads, dim)
 
 
+@functools.cache
+def _flash_varlen_kernel():
+    """FA3's varlen kernel, else FA2's; ``None`` where neither build imports."""
+    for attn_impl in ("flash_attention_3", "flash_attention_2"):
+        try:
+            return flash_kernel(attn_impl)
+        except ImportError:
+            continue
+    return None
+
+
+def _packed_varlen_kwargs(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    dropout: float,
+    is_causal: bool | None,
+    kwargs: dict,
+) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+    """The query/key cumulative lengths and longest documents of a maskless packed row, ``None`` for any call the
+    forward's varlen kwargs do not describe."""
+    if not (
+        attention_mask is None
+        and query.is_cuda
+        and env_flag("HALO_FLEX_SLIDING_VARLEN", default=True)
+        and getattr(module, "is_causal", False)
+        and is_causal is not False
+        and dropout == 0.0
+        and kwargs.get("dropout", 0.0) == 0.0
+        and query.shape[0] == 1
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-1] == key.shape[-1] == value.shape[-1]
+        and kwargs.get("cu_seq_lens_q") is not None
+        and kwargs.get("max_length_q") is not None
+        and not kwargs.get("output_attentions", False)
+        and kwargs.get("s_aux") is None
+        and kwargs.get("softcap") in (None, 0.0)
+        and kwargs.get("position_bias") is None
+    ):
+        return None
+    cu_q = kwargs["cu_seq_lens_q"]
+    cu_k = kwargs.get("cu_seq_lens_k", cu_q)
+    max_q = int(kwargs["max_length_q"])
+    max_k = int(kwargs.get("max_length_k", max_q))
+    cu_q = cu_q.to(device=query.device, dtype=torch.int32).contiguous()
+    cu_k = cu_k.to(device=query.device, dtype=torch.int32).contiguous()
+    return cu_q, cu_k, max_q, max_k
+
+
+def _flash_varlen_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    varlen: tuple[torch.Tensor, torch.Tensor, int, int],
+    scale: float,
+    sliding_window: int | None,
+) -> torch.Tensor | None:
+    """The documents of a ``[1, H, N, D]`` row on a flash varlen kernel, which keeps a sliding window's tiles and a
+    document's alone. Returns ``[1, N, H, D]``, ``None`` where no kernel takes the call."""
+    kernel = _flash_varlen_kernel()
+    if kernel is None or query.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    cu_q, cu_k, max_q, max_k = varlen
+    q, k, v = (tensor[0].transpose(0, 1).contiguous() for tensor in (query, key, value))
+    out = kernel(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        softmax_scale=scale,
+        causal=True,
+        # The mask keeps the ``sliding_window`` keys up to and including the query.
+        window_size=(-1, -1) if sliding_window is None else (sliding_window - 1, 0),
+    )
+    return (out[0] if isinstance(out, tuple) else out).unsqueeze(0)
+
+
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
     return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
 
@@ -444,8 +529,10 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    """A maskless packed row whose varlen kwargs delimit its documents on a flash varlen kernel (wide global heads on
+    mem-efficient attention per document), mem-efficient-only causal global calls within the budget on matmul
+    attention, masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per
+    document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -463,6 +550,24 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    varlen = _packed_varlen_kwargs(module, query, key, value, attention_mask, dropout, is_causal, kwargs)
+    if varlen is not None:
+        if query.shape[-1] <= FLASH_MAX_HEAD_DIM:
+            out = _flash_varlen_attention(query, key, value, varlen, scale, sliding_window)
+            if out is not None:
+                return out, None
+            raise RuntimeError(
+                f"{SDPA_FLEX_SLIDING} received maskless varlen packed rows (head_dim={query.shape[-1]}, "
+                f"dtype={query.dtype}, sliding_window={sliding_window}) without a usable flash varlen kernel; "
+                "refusing to fall through to unmasked SDPA (which would cross document boundaries)."
+            )
+        if sliding_window is None:
+            cu_q, _, max_q, _ = varlen
+            return _varlen_causal_attention(query, key, value, (cu_q, max_q), scale), None
+        raise RuntimeError(
+            f"{SDPA_FLEX_SLIDING} received maskless varlen packed rows with head_dim={query.shape[-1]} > "
+            f"{FLASH_MAX_HEAD_DIM} and sliding_window={sliding_window}; no maskless wide-sliding kernel exists."
+        )
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
@@ -487,9 +592,10 @@ def register_flex_sliding_attention() -> str:
         ALL_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, flex_sliding_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_mask)
         logger.info(
-            f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
-            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "
-            "attention or, on packed rows past its budget, per-document mem-efficient attention, the rest on SDPA."
+            f"Registered attention '{SDPA_FLEX_SLIDING}': maskless packed rows on varlen kernels, masked causal "
+            "layers (sliding windows, packed documents) on compiled block-sparse FlexAttention, mem-efficient-only "
+            "global layers on matmul attention or, on packed rows past its budget, per-document mem-efficient "
+            "attention, the rest on SDPA."
         )
     return SDPA_FLEX_SLIDING
 
@@ -529,11 +635,14 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, so no rank compiles one mid-run, and record
-    the deterministic mode they compiled under. Rank-local; the caller fences it."""
+    """Resolve the flash varlen kernel and compile the training and forward-only graphs of each masked call, so no
+    rank loads or compiles one mid-run, and record the deterministic mode they compiled under. Rank-local; the caller
+    fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    if env_flag("HALO_FLEX_SLIDING_VARLEN", default=True):
+        _flash_varlen_kernel()
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return

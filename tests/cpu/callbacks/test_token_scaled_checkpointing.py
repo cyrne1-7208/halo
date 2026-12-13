@@ -1,0 +1,356 @@
+#!/usr/bin/env python
+"""Token-scaled checkpointing: step 1 runs fully checkpointed, step 2 is measured, and before every later micro-batch
+the world's widest token count re-prices that step onto the policy ladder, the layer flags moving only on a change;
+the offline GRPO trainer's gates and hooks around it."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import Qwen3Config, Qwen3ForCausalLM
+
+from halo.callbacks import gradient_checkpointing_plan as plan_callback
+from halo.callbacks.gradient_checkpointing_plan import (
+    GradientCheckpointingPlanCallback,
+    MemoryReader,
+    TokenScaledCheckpointingCallback,
+    build_token_scaled_checkpointing_callback,
+)
+from halo.models.gradient_checkpointing_plan import (
+    DENSE_BUDGET_FRACTION,
+    TOKEN_SCALED_SAFETY,
+    PlanContext,
+    StepMemory,
+    candidate_policies,
+    checkpointed_layer_count,
+    plan_layers,
+    scale_step_memory,
+)
+from halo.trainers.grpo.offline import trainer as offline_trainer
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from tests.common.models import TINY_QWEN3_CONFIG
+
+LAYERS = 8
+STATIC = 1000
+MEASURED_TOKENS = 1000
+# Every peak 2000 and one layer's activations 100: under a 3400-byte budget, 1.0x the measured tokens fits no
+# checkpointing, 1.2x checkpoints every 4th layer, 2.0x every layer.
+MEASURED = StepMemory(
+    peak=2000,
+    head_phase_peak=2000,
+    backward_peak=2000,
+    layer_recompute_bytes=100,
+    layer_input_bytes=0,
+    reserved_peak=2000,
+    non_torch_bytes=0,
+)
+TOTAL_DEVICE_BYTES = 4000  # dense budget: int(4000 * 0.85) = 3400
+CONTEXT = PlanContext(
+    num_layers=LAYERS,
+    gradient_checkpointing=True,
+    every_n_layers_configured=False,
+    offload=False,
+    pp_size=1,
+    torch_compile=False,
+    trains_on_generated_rollouts=False,
+    auto_find_batch_size=False,
+    packed_rows=True,
+    multimodal_rows=False,
+    ep_group_size=1,
+    looped_layers=False,
+)
+
+
+def _model() -> Qwen3ForCausalLM:
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(**{**TINY_QWEN3_CONFIG, "num_hidden_layers": LAYERS}))
+    model.gradient_checkpointing_enable()
+    return model.train()
+
+
+def _checkpointed(model) -> int:
+    return sum(layer.gradient_checkpointing for layer in plan_layers(model))
+
+
+class _FakeProbe:
+    def __init__(self, model, reader):
+        self.marked = False
+
+    def mark_backward_end(self) -> None:
+        self.marked = True
+
+    def close(self) -> StepMemory:
+        return MEASURED
+
+
+_READER = MemoryReader(
+    allocated=lambda: STATIC,
+    peak=lambda: MEASURED.peak,
+    reserved_peak=lambda: MEASURED.reserved_peak,
+    reset_peak=lambda: None,
+    non_torch=lambda: 0,
+)
+
+
+@pytest.fixture
+def callback(monkeypatch):
+    monkeypatch.setattr(plan_callback, "StepMemoryProbe", _FakeProbe)
+    return TokenScaledCheckpointingCallback(CONTEXT, total_device_bytes=TOTAL_DEVICE_BYTES, reader=_READER)
+
+
+@pytest.fixture
+def applied(monkeypatch) -> list[int]:
+    """Every policy the callback applies, applied for real."""
+    calls, apply = [], plan_callback.apply_checkpointing_policy
+
+    def recording(model, every_n_layers):
+        calls.append(every_n_layers)
+        return apply(model, every_n_layers)
+
+    monkeypatch.setattr(plan_callback, "apply_checkpointing_policy", recording)
+    return calls
+
+
+def _step(callback, model, step: int, *micro_batches: int) -> None:
+    callback.on_step_begin(None, None, None, model=model)
+    for tokens in micro_batches:
+        callback.observe_microbatch(model, tokens)
+    callback.on_pre_optimizer_step(None, None, None)
+    callback.on_step_end(None, SimpleNamespace(global_step=step), None, model=model)
+
+
+def test_scaling_grows_activations_by_the_token_ratio_with_headroom_and_floors_the_peaks_at_one():
+    doubled = scale_step_memory(MEASURED, STATIC, 2.0)
+    assert doubled.layer_recompute_bytes == math.ceil(100 * 2.0 * TOKEN_SCALED_SAFETY) >= 240
+    assert doubled.peak == STATIC + math.ceil(1000 * (TOKEN_SCALED_SAFETY * 2.0)) >= STATIC + 2400
+    halved = scale_step_memory(MEASURED, STATIC, 0.5)
+    assert halved.layer_recompute_bytes == math.ceil(100 * 0.5 * TOKEN_SCALED_SAFETY) < 100
+    # The gradients inside each peak's share do not shrink with fewer tokens.
+    assert (
+        halved.peak == halved.head_phase_peak == halved.backward_peak == STATIC + math.ceil(1000 * TOKEN_SCALED_SAFETY)
+    )
+    assert halved.reserved_peak == MEASURED.reserved_peak and halved.non_torch_bytes == MEASURED.non_torch_bytes
+    inputs = scale_step_memory(StepMemory(10, 10, 10, 10, 7, 10, 0), 0, 0.5)
+    assert inputs.layer_input_bytes == 3, "the checkpointed input takes the ratio without headroom, rounded down"
+
+
+def test_the_ladder_is_the_plan_ladder():
+    assert candidate_policies(30) == [0, 8, 4, 3, 2, 1]
+    assert candidate_policies(LAYERS) == [0, 8, 4, 3, 2, 1]
+
+
+def test_step_one_warms_fully_checkpointed_and_runs_no_collective(callback, applied, monkeypatch):
+    model = _model()
+    monkeypatch.setattr(plan_callback, "rank_max", lambda values: pytest.fail("step 1 ran a collective"))
+    callback.on_step_begin(None, None, None, model=model)
+    callback.observe_microbatch(model, 4 * MEASURED_TOKENS)
+    assert applied == [] and _checkpointed(model) == LAYERS and callback.every_n_layers == 1
+
+
+def test_step_two_is_measured_at_its_widest_micro_batch_without_a_switch(callback, applied):
+    model = _model()
+    _step(callback, model, 1, MEASURED_TOKENS)
+    _step(callback, model, 2, MEASURED_TOKENS // 2, MEASURED_TOKENS)
+    assert applied == [] and _checkpointed(model) == LAYERS
+    assert callback._measured == MEASURED and callback._measured_tokens == MEASURED_TOKENS
+    assert callback._static_bytes == STATIC
+    assert callback._budget == int(TOTAL_DEVICE_BYTES * DENSE_BUDGET_FRACTION)
+
+
+def test_later_micro_batches_switch_on_policy_changes_only_up_and_down_the_ladder(callback, applied):
+    model = _model()
+    _step(callback, model, 1, MEASURED_TOKENS)
+    _step(callback, model, 2, MEASURED_TOKENS)
+    expected = []
+    for step, (tokens, policy) in enumerate(
+        [
+            (MEASURED_TOKENS, 0),
+            (MEASURED_TOKENS, 0),
+            (2 * MEASURED_TOKENS, 1),
+            (int(1.2 * MEASURED_TOKENS), 4),
+            (MEASURED_TOKENS // 2, 0),
+        ],
+        start=3,
+    ):
+        _step(callback, model, step, tokens)
+        if not expected or expected[-1] != policy:
+            expected.append(policy)
+        assert callback.every_n_layers == policy
+        assert _checkpointed(model) == checkpointed_layer_count(LAYERS, policy)
+    assert applied == expected == [0, 1, 4, 0]
+
+
+def test_every_rank_prices_the_worlds_widest_micro_batch(callback, applied, monkeypatch):
+    model = _model()
+    peer_tokens = {"value": MEASURED_TOKENS}
+    monkeypatch.setattr(
+        plan_callback,
+        "rank_max",
+        lambda values: [max(values[0], peer_tokens["value"])] if len(values) == 1 else list(values),
+    )
+    _step(callback, model, 1, 1)
+    _step(callback, model, 2, 1)
+    assert callback._measured_tokens == MEASURED_TOKENS, "the measured step records the world's widest micro-batch"
+    peer_tokens["value"] = 2 * MEASURED_TOKENS
+    _step(callback, model, 3, 1)
+    assert applied == [1], "a short local micro-batch must still take the policy a peer's long one needs"
+
+
+def test_a_measured_step_with_no_recompute_raises(monkeypatch):
+    class _NothingRecomputed(_FakeProbe):
+        def close(self):
+            return None
+
+    monkeypatch.setattr(plan_callback, "StepMemoryProbe", _NothingRecomputed)
+    callback = TokenScaledCheckpointingCallback(CONTEXT, total_device_bytes=TOTAL_DEVICE_BYTES, reader=_READER)
+    model = _model()
+    _step(callback, model, 1, MEASURED_TOKENS)
+    with pytest.raises(RuntimeError, match="no checkpointed layer recomputed"):
+        _step(callback, model, 2, MEASURED_TOKENS)
+
+
+def _training_config(**kwargs):
+    defaults = {
+        "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": True},
+        "torch_compile": False,
+        "auto_find_batch_size": False,
+    }
+    return SimpleNamespace(**{**defaults, **kwargs})
+
+
+_LAYOUT = SimpleNamespace(pp_size=1, ep_group_size=8)
+
+
+def _build(config, model):
+    return build_token_scaled_checkpointing_callback(config, model, _LAYOUT, OfflineGRPOTrainer, multimodal_rows=False)
+
+
+def test_the_builder_is_off_without_a_gpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert _build(_training_config(), _model()) is None
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        _training_config(gradient_checkpointing_kwargs={"use_reentrant": True, "every_n_layers": 2}),
+        _training_config(torch_compile=True),
+        _training_config(gradient_checkpointing=False),
+    ],
+    ids=["explicit_every_n_layers", "torch_compile", "checkpointing_off"],
+)
+def test_the_builder_honours_the_plans_refusals(monkeypatch, config):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda index: pytest.fail("a refused run read the device")
+    )
+    assert _build(config, _model()) is None
+
+
+def test_the_builder_takes_unpacked_rows_and_budgets_on_the_device(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=141 * 2**30))
+    callback = _build(_training_config(), _model())
+    assert isinstance(callback, TokenScaledCheckpointingCallback)
+    assert callback.total_device_bytes == 141 * 2**30
+    assert callback.context.num_layers == LAYERS and callback.context.ep_group_size == 8
+
+
+def _stub_trainer(**attributes) -> OfflineGRPOTrainer:
+    trainer = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
+    trainer.parallelism_config = SimpleNamespace(is_cp_mode=False)
+    trainer._packs_microbatches = False
+    for name, value in attributes.items():
+        setattr(trainer, name, value)
+    return trainer
+
+
+def _batch():
+    return {
+        "prompt_input_ids": torch.zeros(2, 5, dtype=torch.long),
+        "prompt_attention_mask": torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]]),
+        "completion_input_ids": torch.zeros(2, 4, dtype=torch.long),
+        "completion_attention_mask": torch.tensor([[1, 1, 0, 0], [1, 1, 1, 1]]),
+    }
+
+
+def test_a_micro_batch_counts_its_real_tokens_when_packed_and_its_grid_when_padded():
+    assert _stub_trainer(_packs_microbatches=True)._microbatch_tokens(_batch()) == 3 + 5 + 2 + 4
+    assert _stub_trainer()._microbatch_tokens(_batch()) == 2 * (5 + 4)
+
+
+def test_the_training_step_hands_each_micro_batch_to_the_plan_before_its_forward(monkeypatch):
+    seen = []
+    parent = next(cls for cls in OfflineGRPOTrainer.__mro__[1:] if "training_step" in vars(cls))
+    monkeypatch.setattr(parent, "training_step", lambda self, model, inputs, n=None: seen.append("forward"))
+    plan = SimpleNamespace(observe_microbatch=lambda model, tokens: seen.append(tokens))
+    trainer = _stub_trainer(_token_scaled_checkpointing=plan, _pp_runner=None, _packs_microbatches=True)
+    trainer.training_step(None, _batch(), num_items_in_batch=torch.tensor(1.0))
+    assert seen == [14, "forward"]
+
+
+def _finishing_trainer(configured: list) -> OfflineGRPOTrainer:
+    """A trainer whose post-``Trainer`` setup runs only the settings' agreement and the checkpointing gate."""
+    trainer = _stub_trainer(
+        model=SimpleNamespace(add_model_tags=lambda tags: None),
+        ref_model=None,
+        _precompute_reference=False,
+    )
+    for name in (
+        "_cache_group_ids",
+        "_configure_distributed_modes",
+        "_reject_unreproducible_chunked_head",
+        "_verify_full_logits_fit",
+        "_warm_packed_scoring",
+        "_loss_logits_width",
+    ):
+        setattr(trainer, name, lambda *args, **kwargs: None)
+    trainer._configure_token_scaled_checkpointing = lambda *, is_vlm: configured.append(is_vlm)
+    return trainer
+
+
+@pytest.mark.parametrize("value, configures", [(None, True), ("1", True), ("0", False)])
+def test_the_selective_checkpointing_knob_defaults_on_and_opts_out(monkeypatch, value, configures):
+    if value is None:
+        monkeypatch.delenv("HALO_OFFLINE_GRPO_SELECTIVE_GC", raising=False)
+    else:
+        monkeypatch.setenv("HALO_OFFLINE_GRPO_SELECTIVE_GC", value)
+    configured = []
+    _finishing_trainer(configured)._finish_offline_init(None, None, is_vlm=False)
+    assert configured == ([False] if configures else [])
+
+
+def test_the_trainer_leaves_an_explicit_plan_and_a_run_without_checkpointing_alone(monkeypatch):
+    monkeypatch.setattr(offline_trainer, "build_token_scaled_checkpointing_callback", lambda *a, **k: pytest.fail())
+    for args, callbacks in (
+        (SimpleNamespace(gradient_checkpointing=False), []),
+        (
+            SimpleNamespace(gradient_checkpointing=True),
+            [GradientCheckpointingPlanCallback(CONTEXT, total_device_bytes=1)],
+        ),
+    ):
+        trainer = _stub_trainer(args=args, callback_handler=SimpleNamespace(callbacks=callbacks))
+        trainer._configure_token_scaled_checkpointing(is_vlm=False)
+        assert trainer._token_scaled_checkpointing is None
+
+
+def test_the_trainer_adds_the_callback_it_builds(monkeypatch):
+    built = TokenScaledCheckpointingCallback(CONTEXT, total_device_bytes=TOTAL_DEVICE_BYTES, reader=_READER)
+    monkeypatch.setattr(offline_trainer, "build_token_scaled_checkpointing_callback", lambda *a, **k: built)
+    added = []
+    trainer = _stub_trainer(
+        args=SimpleNamespace(gradient_checkpointing=True),
+        callback_handler=SimpleNamespace(callbacks=[]),
+        accelerator=SimpleNamespace(unwrap_model=lambda model: model),
+        model=None,
+        add_callback=added.append,
+    )
+    trainer._configure_token_scaled_checkpointing(is_vlm=False)
+    assert added == [built] and trainer._token_scaled_checkpointing is built
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
