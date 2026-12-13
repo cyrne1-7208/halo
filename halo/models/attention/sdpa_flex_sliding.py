@@ -1,6 +1,6 @@
-"""The ``sdpa_flex_sliding`` attention: maskless packed rows on varlen kernels, masked causal layers on compiled
-FlexAttention, wide-head global layers on matmul attention or mem-efficient attention per document; the rest on
-``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: maskless packed rows on varlen kernels (wide-head global layers on matmul
+attention per document within its budget, else on mem-efficient varlen), masked causal layers on compiled
+FlexAttention, the rest on ``sdpa``."""
 
 from __future__ import annotations
 
@@ -80,6 +80,8 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+# On a ``cu_seqlens`` tensor, so every global layer of a microbatch shares one host read.
+_VARLEN_DOC_LENGTHS_ATTR = "_flex_sliding_doc_lengths"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -303,6 +305,23 @@ def _matmul_global_attention(
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
+def _packed_matmul_global_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    doc_lengths: tuple[int, ...],
+    scaling: float,
+) -> torch.Tensor:
+    """Causal matmul attention over each document of a ``[1, H, N, D]`` row; ``doc_lengths`` are positive and sum to
+    ``N``. Returns ``[1, N, H, D]``."""
+    documents = zip(
+        query.split(doc_lengths, dim=-2), key.split(doc_lengths, dim=-2), value.split(doc_lengths, dim=-2), strict=True
+    )
+    return torch.cat(
+        [_matmul_global_attention(q, k, v, None, scaling, is_causal=True) for q, k, v in documents], dim=1
+    )
+
+
 class _VarlenCausalAttention(torch.autograd.Function):
     """The kernel SDPA runs these heads on, causal within each ``cu_seqlens`` document, over their own tiles."""
 
@@ -397,7 +416,7 @@ def _packed_varlen_kwargs(
     kwargs: dict,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
     """The query/key cumulative lengths and longest documents of a maskless packed row, ``None`` for any call the
-    forward's varlen kwargs do not describe."""
+    forward's varlen kwargs do not describe. Query and key share one tensor when the call gave one."""
     if not (
         attention_mask is None
         and query.is_cuda
@@ -418,13 +437,27 @@ def _packed_varlen_kwargs(
         and kwargs.get("position_bias") is None
     ):
         return None
-    cu_q = kwargs["cu_seq_lens_q"]
-    cu_k = kwargs.get("cu_seq_lens_k", cu_q)
+    given_q = kwargs["cu_seq_lens_q"]
+    given_k = kwargs.get("cu_seq_lens_k", given_q)
     max_q = int(kwargs["max_length_q"])
     max_k = int(kwargs.get("max_length_k", max_q))
-    cu_q = cu_q.to(device=query.device, dtype=torch.int32).contiguous()
-    cu_k = cu_k.to(device=query.device, dtype=torch.int32).contiguous()
+    cu_q = given_q.to(device=query.device, dtype=torch.int32).contiguous()  # the same tensor when it already matches
+    cu_k = cu_q if given_k is given_q else given_k.to(device=query.device, dtype=torch.int32).contiguous()
     return cu_q, cu_k, max_q, max_k
+
+
+def _varlen_doc_lengths(cu_q: torch.Tensor) -> tuple[int, ...] | None:
+    """The document lengths of a ``cu_seqlens`` tensor, read from the device once per tensor; ``None`` when it is not
+    a 1-D cumulative sequence of at least one document."""
+    if hasattr(cu_q, _VARLEN_DOC_LENGTHS_ATTR):
+        return getattr(cu_q, _VARLEN_DOC_LENGTHS_ATTR)
+    lengths = None
+    if cu_q.ndim == 1 and cu_q.numel() >= 2:
+        lengths = tuple(cu_q.diff().tolist())
+        if min(lengths) < 0:
+            lengths = None
+    setattr(cu_q, _VARLEN_DOC_LENGTHS_ATTR, lengths)
+    return lengths
 
 
 def _flash_varlen_attention(
@@ -534,7 +567,7 @@ def flex_sliding_attention(
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """A maskless packed row whose varlen kwargs delimit its documents on a flash varlen kernel (wide global heads on
-    mem-efficient attention per document), mem-efficient-only causal global calls within the budget on matmul
+    matmul attention per document within the budget, else on mem-efficient varlen), mem-efficient-only causal global calls within the budget on matmul
     attention, masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per
     document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
@@ -566,7 +599,16 @@ def flex_sliding_attention(
                 "refusing to fall through to unmasked SDPA (which would cross document boundaries)."
             )
         if sliding_window is None:
-            cu_q, _, max_q, _ = varlen
+            cu_q, cu_k, max_q, _ = varlen
+            doc_lengths = _varlen_doc_lengths(cu_q) if cu_q is cu_k and query.shape[-1] == value.shape[-1] else None
+            if (
+                doc_lengths is not None
+                and min(doc_lengths) > 0
+                and sum(doc_lengths) == query.shape[-2]
+                and sum(n * n for n in doc_lengths) * query.shape[1] * _SAVED_BYTES_PER_SCORE
+                <= MATMUL_GLOBAL_BUDGET_BYTES
+            ):
+                return _packed_matmul_global_attention(query, key, value, doc_lengths, scale), None
             return _varlen_causal_attention(query, key, value, (cu_q, max_q), scale), None
         raise RuntimeError(
             f"{SDPA_FLEX_SLIDING} received maskless varlen packed rows with head_dim={query.shape[-1]} > "

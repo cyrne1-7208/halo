@@ -287,21 +287,96 @@ def test_wide_global_heads_match_per_document_causal_attention(monkeypatch, scal
         torch.testing.assert_close(made.grad, wanted.grad, rtol=1e-5, atol=1e-6)
 
 
-def test_a_wide_global_call_takes_the_per_document_path_and_a_wide_sliding_one_refuses(monkeypatch):
+def _wide_row_inputs(dim: int, documents: tuple[int, ...], heads: int = HEADS):
+    total = sum(documents)
+    cu = torch.tensor([0, *documents], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    shapes = (heads, KV_HEADS, KV_HEADS)
+    tensors = [(torch.randn(1, h, total, dim) * 0.02).requires_grad_() for h in shapes]
+    return cu, tensors
+
+
+def test_a_wide_global_call_within_budget_runs_matmul_attention_per_document(monkeypatch):
+    def refuse(*args):
+        raise AssertionError("within budget, the mem-efficient kernel must not run")
+
+    monkeypatch.setattr(sdpa_flex_sliding, "_varlen_causal_attention", refuse)
+    monkeypatch.setattr(
+        sdpa_flex_sliding, "bmm_fp32", lambda a, b: torch.bmm(*(t.as_subclass(torch.Tensor).float() for t in (a, b)))
+    )
+    torch.manual_seed(0)
+    dim = 2 * sdpa_flex_sliding.FLASH_MAX_HEAD_DIM
+    documents = (5, 1, 7)
+    cu, (query, key, value) = _wide_row_inputs(dim, documents)
+    kwargs = {"cu_seq_lens_q": cu, "cu_seq_lens_k": cu, "max_length_q": max(documents)}
+    upstream = torch.randn(1, sum(documents), HEADS, dim) * 0.1
+
+    out, weights = _call(query, key, value, sliding_window=None, scaling=0.25, **kwargs)
+    (out * upstream).sum().backward()
+    assert weights is None
+    # The second layer of the microbatch reads the documents from the cache, not the device.
+    assert getattr(cu, sdpa_flex_sliding._VARLEN_DOC_LENGTHS_ATTR) == documents
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda self: pytest.fail("host read after the first layer"))
+    _call(query, key, value, sliding_window=None, scaling=0.25, **kwargs)
+    monkeypatch.undo()
+
+    reference = [t.detach().clone().requires_grad_() for t in (query, key, value)]
+    expected = []
+    for start, end in zip(cu.tolist()[:-1], cu.tolist()[1:], strict=True):
+        q, k, v = (t[:, :, start:end] for t in reference)
+        expected.append(F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=0.25, enable_gqa=True))
+    expected = torch.cat(expected, dim=2).transpose(1, 2)
+    (expected * upstream).sum().backward()
+
+    torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-6)
+    for made, wanted in zip((query, key, value), reference, strict=True):
+        torch.testing.assert_close(made.grad, wanted.grad, rtol=1e-4, atol=1e-6)
+
+
+def test_a_wide_global_call_past_the_budget_keeps_the_mem_efficient_kernel(monkeypatch):
     routed = []
     sentinel = object()
     monkeypatch.setattr(
         sdpa_flex_sliding,
         "_varlen_causal_attention",
-        lambda q, k, v, documents, scale: routed.append(scale) or sentinel,
+        lambda q, k, v, documents, scale: routed.append((documents[1], scale)) or sentinel,
     )
+    monkeypatch.setattr(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 1)
     dim = 2 * sdpa_flex_sliding.FLASH_MAX_HEAD_DIM
     query, key, value = _row(HEADS, dim), _row(KV_HEADS, dim), _row(KV_HEADS, dim)
 
     assert _call(query, key, value, sliding_window=None) == (sentinel, None)
-    assert routed == [1.0]
+    assert routed == [(9, 1.0)]
+
+
+def test_a_wide_global_call_with_distinct_key_boundaries_keeps_the_mem_efficient_kernel(monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(sdpa_flex_sliding, "_varlen_causal_attention", lambda *args: sentinel)
+    dim = 2 * sdpa_flex_sliding.FLASH_MAX_HEAD_DIM
+    query, key, value = _row(HEADS, dim), _row(KV_HEADS, dim), _row(KV_HEADS, dim)
+
+    assert _call(query, key, value, sliding_window=None, cu_seq_lens_k=CU_SEQLENS.clone()) == (sentinel, None)
+
+
+def test_a_wide_sliding_call_refuses():
+    dim = 2 * sdpa_flex_sliding.FLASH_MAX_HEAD_DIM
+    query, key, value = _row(HEADS, dim), _row(KV_HEADS, dim), _row(KV_HEADS, dim)
+
     with pytest.raises(RuntimeError, match="wide-sliding"):
         _call(query, key, value, sliding_window=4)
+
+
+@pytest.mark.parametrize(
+    "cu, expected",
+    [
+        (torch.tensor([0, 3, 4], dtype=torch.int32), (3, 1)),
+        (torch.tensor([0], dtype=torch.int32), None),
+        (torch.tensor([0, 5, 3], dtype=torch.int32), None),
+        (torch.zeros(2, 2, dtype=torch.int32), None),
+    ],
+    ids=["documents", "no_document", "decreasing", "not_1d"],
+)
+def test_document_lengths_are_none_unless_cu_seqlens_is_cumulative(cu, expected):
+    assert sdpa_flex_sliding._varlen_doc_lengths(cu) == expected
 
 
 if __name__ == "__main__":
