@@ -1,0 +1,34 @@
+name, memory.total [MiB]
+NVIDIA H200, 143771 MiB
+Cloning into '/tmp/head'...
+warning: remote HEAD refers to nonexistent ref, unable to checkout
+Switched to a new branch 'opt-hf'
+branch 'opt-hf' set up to track 'origin/opt-hf'.
+b9da225f323f6deb8153d9db6b7fc401abca8b73
+40a44ac83fca59435f145cdecafc62c314c5716a
+All checks passed!
+21 files already formatted
+[compare] scratch root /tmp/ref (from --root)
+[compare] qwen3-4b-offline-grpo-1gpu: 12 measured launches and 4 discarded warm-up launches, each a model load and 100 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/base-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/base-3
+qwen3-4b-offline-grpo-1gpu: base b9da225f323f, head 40a44ac83fca
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       4.60                6.20    1.349      31.5      31.5  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       11.3                35.5    3.131      31.6      45.7  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 2 of 2 points): 2.055 (+105.5%, 2 points outside noise)
+[compare] wrote /vol/opt-hf-official-1gpu/final_run/result.json

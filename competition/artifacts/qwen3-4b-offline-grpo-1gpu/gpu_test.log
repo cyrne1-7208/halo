@@ -1,0 +1,64 @@
+NCCL version 2.31.2+cuda13.3
+
+[2026-12-13 14:31:15] modal:118:118 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+
+[2026-12-13 14:31:15] modal:118:118 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):45 NCCL WARN NET/OFI gin: OFI NET plugin has not been initialized. GIN requires the OFI NET plugin to be active.
+
+[2026-12-13 14:31:15] modal:118:118 [0] ncclResult_t nccl_ofi_gin_init(void**, uint64_t, ncclDebugLogger_t):52 NCCL WARN NET/OFI GIN only supports RDMA transport protocol.
+12/13/2026 14:31:16 - INFO - halo.runtime.process_group - World process group already has a >= timeout (0:30:00); not shortening to 0:30:00.
+12/13/2026 14:31:16 - INFO - halo.runtime.filesystem - Shared-filesystem scope: {'DIST_SHARED_FILESYSTEM': 'shared', 'DIST_INPUT_SHARED_FILESYSTEM': 'shared', 'DIST_OUTPUT_SHARED_FILESYSTEM': 'shared'} (set DIST_SHARED_FILESYSTEM=0 for per-node local storage).
+12/13/2026 14:31:16 - INFO - halo.runtime.process_group - Initialized distributed: backend=nccl timeout=0:30:00 world_size=1
+[Rank 0] Qwen3 fused forwards on flash_attention_3
+12/13/2026 14:31:16 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[Rank 0]   RMSNorm: worst relative error 2.81e-03 (input)
+[Rank 0]   PASS: rms_norm
+12/13/2026 14:31:18 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[Rank 0]   SwiGLU: worst relative error 4.16e-03 (input)
+[Rank 0]   PASS: swiglu
+12/13/2026 14:31:18 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[Rank 0]   full attention: worst relative error 8.26e-03 (k_norm.weight)
+12/13/2026 14:31:24 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[Rank 0]   sliding attention: worst relative error 7.89e-03 (input)
+[Rank 0]   PASS: attention_layers
+12/13/2026 14:31:24 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[WARNING|logging.py:340] 2026-12-13 14:31:24,087 >> You are attempting to use Flash Attention 3 without specifying a dtype. This might lead to unexpected behaviour
+[INFO|configuration_utils.py:1159] 2026-12-13 14:31:24,087 >> Generate config GenerationConfig {
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "use_cache": true
+}
+
+12/13/2026 14:31:36 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[Rank 0]   tiny Qwen3, gradient_checkpointing=False: worst relative error 2.79e-02 (model.layers.6.self_attn.k_norm.weight)
+[Rank 0]   PASS: model_without_checkpointing
+12/13/2026 14:31:36 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[INFO|configuration_utils.py:1159] 2026-12-13 14:31:36,078 >> Generate config GenerationConfig {
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "use_cache": true
+}
+
+/usr/local/lib/python3.12/dist-packages/transformers/modeling_utils.py:3206: FutureWarning: `gradient_checkpointing_enable` is deprecated and will be removed in v6. Use `activation_checkpointing_enable` instead.
+  warnings.warn(
+12/13/2026 14:31:36 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[Rank 0]   tiny Qwen3, gradient_checkpointing=True: worst relative error 2.79e-02 (model.layers.6.self_attn.k_norm.weight)
+[Rank 0]   PASS: model_with_checkpointing
+12/13/2026 14:31:36 - INFO - halo.models.families.qwen3 - Applied Qwen3 fused CUDA ops (Liger RMSNorm, Triton SwiGLU, packed FA2/FA3 varlen attention with compiled QK-norm and RoPE; HALO_QWEN3_FUSED_OPS=0 restores upstream's forwards).
+[INFO|configuration_utils.py:1159] 2026-12-13 14:31:36,210 >> Generate config GenerationConfig {
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "use_cache": true
+}
+
+[Rank 0]   PASS: frozen_projections
+[Rank 0] 
+--- checks ---
+[Rank 0]   rms_norm: PASS
+[Rank 0]   swiglu: PASS
+[Rank 0]   attention_layers: PASS
+[Rank 0]   model_without_checkpointing: PASS
+[Rank 0]   model_with_checkpointing: PASS
+[Rank 0]   frozen_projections: PASS
+[Rank 0] 
+RESULT: PASS
+__HALO_TEST_RESULT__ {"status": "pass", "checks": {"rms_norm": true, "swiglu": true, "attention_layers": true, "model_without_checkpointing": true, "model_with_checkpointing": true, "frozen_projections": true}, "metrics": {}}
