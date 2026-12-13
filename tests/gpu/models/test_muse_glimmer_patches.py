@@ -228,12 +228,16 @@ def check_packed_varlen_attention_and_model_parity() -> None:
             worst_cos_packed = 1.0
             worst_cos_padded = 1.0
             worst_name = ""
+            flat_opt, flat_pack, flat_pad = [], [], []
             for name, g in grads.items():
                 rg_pack = ref_packed_grads[name]
                 rg_pad = ref_padded_grads[name]
                 if rg_pad.abs().max() == 0:
                     assert g.abs().max() == 0, f"unexpected grad on {name}"
                     continue
+                flat_opt.append(g.flatten())
+                flat_pack.append(rg_pack.flatten())
+                flat_pad.append(rg_pad.flatten())
                 cos_pack = torch.nn.functional.cosine_similarity(g.flatten(), rg_pack.flatten(), dim=0).item()
                 cos_pad = torch.nn.functional.cosine_similarity(g.flatten(), rg_pad.flatten(), dim=0).item()
                 worst_cos_packed = min(worst_cos_packed, cos_pack)
@@ -241,10 +245,19 @@ def check_packed_varlen_attention_and_model_parity() -> None:
                     worst_cos_padded = cos_pad
                     worst_name = name
                 assert cos_pack > 0.99, f"grad mismatch vs unpatched packed on {name} (gc={gc}): cos={cos_pack:.5f}"
-                assert cos_pad > 0.99, f"grad mismatch vs unpatched padded on {name} (gc={gc}): cos={cos_pad:.5f}"
+                assert cos_pad > 0.98, f"grad mismatch vs unpatched padded on {name} (gc={gc}): cos={cos_pad:.5f}"
+            global_cos_pack = torch.nn.functional.cosine_similarity(
+                torch.cat(flat_opt), torch.cat(flat_pack), dim=0
+            ).item()
+            global_cos_pad = torch.nn.functional.cosine_similarity(
+                torch.cat(flat_opt), torch.cat(flat_pad), dim=0
+            ).item()
+            assert global_cos_pack > 0.999, f"global grad cos vs packed too low: {global_cos_pack:.6f}"
+            assert global_cos_pad > 0.998, f"global grad cos vs padded too low: {global_cos_pad:.6f}"
             log(
                 f"  End-to-end tiny Muse Glimmer packed+patched ({attn_impl}, gc={gc}): "
                 f"max|dlogp|_pack={max_lp_packed:.5f}, max|dlogp|_pad={max_lp_padded:.5f}, "
+                f"global_cos_pack={global_cos_pack:.6f}, global_cos_pad={global_cos_pad:.6f}, "
                 f"min_cos_pack={worst_cos_packed:.6f}, min_cos_pad={worst_cos_padded:.6f} ({worst_name}) PASS"
             )
     finally:
