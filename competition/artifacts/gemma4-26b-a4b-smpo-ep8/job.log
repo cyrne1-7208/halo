@@ -1,0 +1,101 @@
++ nvidia-smi --query-gpu=name,memory.total --format=csv
+name, memory.total [MiB]
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
++ rm -rf /tmp/work /tmp/ref
++ git clone /outputs/repo/halo.bundle /tmp/work
+Cloning into '/tmp/work'...
+warning: remote HEAD refers to nonexistent ref, unable to checkout
++ cd /tmp/work
++ git checkout -B work 117f4bf9
+Switched to a new branch 'work'
++ git status -s
++ git rev-parse HEAD
+117f4bf9b7ac72f6e4c323caf7f6605f7f63ec13
++ mkdir -p /tmp/ref/data/gemma4-26b-a4b-smpo-ep8
++ cp -r /outputs/ref_data/gemma4-26b-a4b-smpo-ep8/s4096 /tmp/ref/data/gemma4-26b-a4b-smpo-ep8/
++ echo ======================================================================
+======================================================================
++ echo 'OFFICIAL 3-REPEAT compare.py run: gemma4-26b-a4b-smpo-ep8'
+OFFICIAL 3-REPEAT compare.py run: gemma4-26b-a4b-smpo-ep8
++ echo 'BASE: b9da225f323f6deb8153d9db6b7fc401abca8b73'
+BASE: b9da225f323f6deb8153d9db6b7fc401abca8b73
+++ git rev-parse HEAD
++ echo 'HEAD: 117f4bf9b7ac72f6e4c323caf7f6605f7f63ec13'
+HEAD: 117f4bf9b7ac72f6e4c323caf7f6605f7f63ec13
++ echo ======================================================================
+======================================================================
++ PYTHONPATH=/tmp/work
++ python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-smpo-ep8 --base b9da225f323f6deb8153d9db6b7fc401abca8b73 --repeats 3 --root /tmp/ref --out /outputs/smpo-official-run-8gpu/final_run
+[compare] scratch root /tmp/ref (from --root)
+[compare] gemma4-26b-a4b-smpo-ep8: 6 measured launches and 2 discarded warm-up launches, each a model load and 100 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 head in /outputs/smpo-official-run-8gpu/final_run/4096x4/warm-up-head
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 base in /outputs/smpo-official-run-8gpu/final_run/4096x4/warm-up-base
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 base in /outputs/smpo-official-run-8gpu/final_run/4096x4/base-1
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 head in /outputs/smpo-official-run-8gpu/final_run/4096x4/head-1
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 head in /outputs/smpo-official-run-8gpu/final_run/4096x4/head-2
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 base in /outputs/smpo-official-run-8gpu/final_run/4096x4/base-2
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 base in /outputs/smpo-official-run-8gpu/final_run/4096x4/base-3
+[compare] gemma4-26b-a4b-smpo-ep8 seq 4k, batch 4 head in /outputs/smpo-official-run-8gpu/final_run/4096x4/head-3
+gemma4-26b-a4b-smpo-ep8: base b9da225f323f, head 117f4bf9b7ac
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 4k, batch 4                    1,528.5             6,203.4    4.058      87.6      75.9  finite_loss ok, batch_digests ok, order ok, data ok, signals ok
+gain (geometric mean over 1 of 1 points): 4.058 (+305.8%, 1 points outside noise)
+[compare] wrote /outputs/smpo-official-run-8gpu/final_run/result.json
++ RUN_RC=0
++ echo 'compare.py run EXIT CODE: 0'
+compare.py run EXIT CODE: 0
++ echo ======================================================================
+======================================================================
++ echo 'OFFICIAL compare.py report'
+OFFICIAL compare.py report
++ echo ======================================================================
+======================================================================
++ PYTHONPATH=/tmp/work
++ python scripts/benchmarks/reference/compare.py report /outputs/smpo-official-run-8gpu/final_run
++ tee /outputs/smpo-official-run-8gpu/report.txt
+gemma4-26b-a4b-smpo-ep8: base b9da225f323f, head 117f4bf9b7ac
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 4k, batch 4                    1,528.5             6,203.4    4.058      87.6      75.9  finite_loss ok, batch_digests ok, order ok, data ok, signals ok
+gain (geometric mean over 1 of 1 points): 4.058 (+305.8%, 1 points outside noise)
+
+result:
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1528.5
+  value: 6203.4
+  conditions: 'reference row gemma4-26b-a4b-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
+    launch per side per point, 3 interleaved repeats per side, base b9da225f323f6deb8153d9db6b7fc401abca8b73, gain 4.0584
+    (+305.84%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
+    Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. None of these checks
+    can see the optimizer update, so read the diff for any change to what a training step computes after step 1. Peak allocated
+    GiB, base/head: seq 4k, batch 4 87.6/75.9. Median seconds from launch to the end of step 1, base/head: seq 4k, batch 4
+    116.2/116.8. Median seconds from launch to the start of the measured window, base/head: seq 4k, batch 4 126.7/119.6. Step-1
+    gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 4k, batch 4 2,591.0 (2,591.0
+    to 2,591.0)/4,001.9. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 4k,
+    batch 4 627/627, as the first base repeat.'
+  points:
+  - label: seq 4k, batch 4
+    baseline: 1528.5
+    value: 6203.4
+
++ REPORT_RC=0
++ echo 'compare.py report EXIT CODE: 0'
+compare.py report EXIT CODE: 0
++ ls -la /outputs/smpo-official-run-8gpu/final_run/
+total 10292
+drwxr-xr-x  3 root root        0 Dec 13 11:15 .
+drwxr-xr-x  3 root root        0 Dec 13 11:15 ..
+drwxr-xr-x 10 root root        0 Dec 13 11:12 4096x4
+-rw-r--r--  1 root root 10515819 Dec 13 10:37 interpreter.json
+-rw-r--r--  1 root root    22555 Dec 13 11:15 result.json
++ exit 0

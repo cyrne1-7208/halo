@@ -1,0 +1,28 @@
+gemma4-26b-a4b-smpo-ep8: base b9da225f323f, head 117f4bf9b7ac
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 4k, batch 4                    1,528.5             6,203.4    4.058      87.6      75.9  finite_loss ok, batch_digests ok, order ok, data ok, signals ok
+gain (geometric mean over 1 of 1 points): 4.058 (+305.8%, 1 points outside noise)
+
+result:
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1528.5
+  value: 6203.4
+  conditions: 'reference row gemma4-26b-a4b-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
+    launch per side per point, 3 interleaved repeats per side, base b9da225f323f6deb8153d9db6b7fc401abca8b73, gain 4.0584
+    (+305.84%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
+    Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. None of these checks
+    can see the optimizer update, so read the diff for any change to what a training step computes after step 1. Peak allocated
+    GiB, base/head: seq 4k, batch 4 87.6/75.9. Median seconds from launch to the end of step 1, base/head: seq 4k, batch 4
+    116.2/116.8. Median seconds from launch to the start of the measured window, base/head: seq 4k, batch 4 126.7/119.6. Step-1
+    gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 4k, batch 4 2,591.0 (2,591.0
+    to 2,591.0)/4,001.9. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 4k,
+    batch 4 627/627, as the first base repeat.'
+  points:
+  - label: seq 4k, batch 4
+    baseline: 1528.5
+    value: 6203.4
+

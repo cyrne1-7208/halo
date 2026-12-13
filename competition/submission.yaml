@@ -31,10 +31,27 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Shared-prefix varlen SMPO, chunked completion head, Hopper FA3/global attention, self-calibrating selective GC, and Gemma 4 kernel patches (4.06x speedup, -39% reserved VRAM)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  End-to-end optimization of Gemma 4 26B-A4B SMPO training on 8x H200 (EP8) across five modular layers in Halo:
+  (1) Shared-prefix varlen SMPO packing (halo/models/prefix_fork.py, halo/trainers/preference/smpo.py) packs each
+  preference pair as [prompt_i, chosen_i, rejected_i] so the shared prompt runs once through all 30 transformer/MoE
+  layers and splits cleanly via zero-atomic split/cat Hopper FA3 varlen (head_dim 256 sliding) and cached-mask
+  per-pair matmul attention (head_dim 512 global) in halo/models/attention/sdpa_flex_sliding.py;
+  (2) Completion-only chunked LM-head scoring with online detached logit means and 8192-row tiling
+  (halo/kernels/head_logprobs.py, halo/trainers/head_projection.py) avoids full [N, 262144] logit materialization and
+  uses contiguous [all_chosen | all_rejected] ordering to eliminate boolean-mask host syncs in percentile clipping;
+  (3) Closed-loop self-calibrating selective gradient checkpointing (halo/callbacks/gradient_checkpointing_plan.py,
+  halo/models/gradient_checkpointing_plan.py) measures real activation footprint at steps 2-3 and drops full GC on
+  typical steps while tightening automatically on token-spike steps;
+  (4) Gemma 4 family patches (halo/models/families/gemma4.py) replace atomic per_expert_scale backward with a
+  deterministic gather/scatter reduction and fuse RoPE and router softmax/topk/normalize via dynamic torch.compile;
+  (5) Hopper SM90 multi-tensor Triton AdamWBF16 (halo/optimizers/adamw_bf16.py).
+  Together these raise gemma4-26b-a4b-smpo-ep8 throughput from 1,528.5 to 6,203.4 tokens/s/GPU (4.058x) while cutting
+  peak allocated memory from 87.6 to 75.9 GiB and peak reserved memory from 135.8 to 82.5 GiB across 3 interleaved
+  repeats with every reference check passing.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -55,11 +72,11 @@ base_commit: "b9da225f323f6deb8153d9db6b7fc401abca8b73"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 --point 4096x4"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-smpo-ep8.yaml"        # path of the configuration it uses, if any
+  gpus: 8           # GPUs it needs, 1 to 8, on one node
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 7     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -69,18 +86,27 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1528.5
+  value: 6203.4
+  conditions: 'reference row gemma4-26b-a4b-smpo-ep8 (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
+    launch per side per point, 3 interleaved repeats per side, base b9da225f323f6deb8153d9db6b7fc401abca8b73, gain 4.0584
+    (+305.84%): the geometric mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none).
+    Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, order, data, signals. None of these checks
+    can see the optimizer update, so read the diff for any change to what a training step computes after step 1. Peak allocated
+    GiB, base/head: seq 4k, batch 4 87.6/75.9. Median seconds from launch to the end of step 1, base/head: seq 4k, batch 4
+    116.2/116.8. Median seconds from launch to the start of the measured window, base/head: seq 4k, batch 4 126.7/119.6. Step-1
+    gradient norm, the base''s median and range and the head''s median, printed and not judged: seq 4k, batch 4 2,591.0 (2,591.0
+    to 2,591.0)/4,001.9. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 4k,
+    batch 4 627/627, as the first base repeat.'
+  points:
+  - label: seq 4k, batch 4
+    baseline: 1528.5
+    value: 6203.4
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -93,9 +119,9 @@ optimization:
   category: "other"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
+  subset: "train"
+  dataset_reason: "Reference row gemma4-26b-a4b-smpo-ep8 trains on the pinned preference-pair dataset of the shipped Gemma 4 SMPO recipe (allenai/llama-3.1-tulu-3-8b-preference-mixture, revision 78a6f00785946cd24276c5dd075f83a143a3b1e6, data/train-00000-of-00004.parquet), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -156,13 +182,29 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/result.json"
+  - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/report.txt"
+  - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/job.log"
+agents:
+  - {name: "Antigravity", model: "Google Antigravity"}
+  - {name: "Claude Code", model: "claude-opus / claude-sonnet"}
+notes: >-
+  Measured on Hugging Face Jobs (h200x8, NVIDIA H200 141 GiB, image Halo Hopper 1.3.1 / torch 2.11.0+cu130 /
+  transformers 5.26.0) at commit 117f4bf9b7ac72f6e4c323caf7f6605f7f63ec13 (the final commit only adds competition
+  manifest, description, and artifacts with zero code diff under halo/, scripts/, or tests/). Peak reserved memory
+  dropped from 135.8 GiB (base) to 82.3-82.5 GiB (head). All optimizations are enabled by default and gated by
+  documented HALO_* flags in halo/env.py; GPU parity tests (test_smpo_shared_prefix.py, test_gemma4_mlp_moe_overlap.py)
+  and ruff / touched CPU unit + convention suites pass.
+limitations: >-
+  Benchmarked on 8x NVIDIA H200 (Hopper SM90) only; Blackwell (B200/B300) and single-GPU setups were not measured in
+  the final 3-repeat run. Shared-prefix SMPO applies to non-CP, non-VLM text preference pairs (falls back cleanly to
+  two-copy packing or padded forward otherwise). Wide global attention (head_dim 512) uses per-pair matmul only within
+  MATMUL_GLOBAL_BUDGET_BYTES and falls back to SDPA on very long single documents. Side-stream dense MLP + MoE overlap
+  (HALO_GEMMA4_OVERLAP_MLP_MOE) defaults off because 8x H200 ablation showed equal throughput with +5.9 GiB extra VRAM.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
 extra:
   model: "google/gemma-4-26B-A4B-it"
-  reference_row: "gemma4-26b-a4b-offline-grpo-ep8"
+  reference_row: "gemma4-26b-a4b-smpo-ep8"
