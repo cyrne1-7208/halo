@@ -44,7 +44,7 @@ def _run_script(monkeypatch, tmp_path, *, presharded: bool, kl_beta: float, use_
     )
     monkeypatch.setattr(offline_script, "load_script_datasets", lambda *a, **k: (splits, presharded))
     monkeypatch.setattr(data_setup, "probe_checkpoint", lambda *a, **k: (Qwen3Config(), False))
-    monkeypatch.setattr(offline_script, "default_padded_attn_implementation", lambda *a, **k: "sdpa")
+    monkeypatch.setattr(offline_script, "default_offline_grpo_attn_implementation", lambda *a, **k: "sdpa")
     monkeypatch.setattr(offline_script, "load_model_and_tokenizer", model_load)
     offline_script.main()
 

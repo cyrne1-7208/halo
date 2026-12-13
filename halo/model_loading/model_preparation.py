@@ -44,6 +44,7 @@ from halo.models.attention.selection import (
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3 import apply_qwen3_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.qwen4_exp.releases import find_flash_next_classes
 from halo.models.families.zaya import apply_zaya_patches
@@ -203,6 +204,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
         apply_nemotron_h_patches()
+    # Else every packed Qwen3 attention layer transposes q/k/v into transformers' layout and back, and runs its
+    # QK-norms, RoPE, RMSNorms and SwiGLU as chains of eager kernels when Liger is off.
+    if model_type_matches(model_config, "qwen3"):
+        apply_qwen3_patches()
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if find_flash_next_classes(model_config) is not None:

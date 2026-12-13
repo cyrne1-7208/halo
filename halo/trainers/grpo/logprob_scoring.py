@@ -33,7 +33,7 @@ from halo.models.segment_markers import segment_markers_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
-from halo.trainers.grpo.packed_forward import build_packed_rows
+from halo.trainers.grpo.packed_forward import build_packed_rows, packed_attention_mask, supports_varlen_rows
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 
@@ -426,7 +426,10 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        config = unwrapped_model.config
+        rows = build_packed_rows(
+            input_ids, spans, widths, segment_markers_for(config), varlen=supports_varlen_rows(config)
+        )
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
@@ -436,13 +439,37 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
         )
 
+    def _packed_backbone(self, unwrapped_model):
+        """Cached per model instance so each step avoids re-walking every submodule through accelerate's unwrapper."""
+        cache = getattr(self, "_packed_backbones", None)
+        if cache is None:
+            cache = self._packed_backbones = weakref.WeakKeyDictionary()
+        if unwrapped_model not in cache:
+            cache[unwrapped_model] = hidden_state_backbone(unwrapped_model)
+        return cache[unwrapped_model]
+
+    def _packed_attention_mask(self, unwrapped_model, rows):
+        if "cu_seq_lens_q" not in rows.kwargs:
+            return None
+        attn_impl = effective_attn_implementation(unwrapped_model.config)
+        cache = getattr(self, "_packed_mask_templates", None)
+        if cache is None:
+            cache = self._packed_mask_templates = weakref.WeakKeyDictionary()
+        cached = cache.get(unwrapped_model)
+        if cached is None or cached[0] != attn_impl:
+            template = packed_attention_mask(unwrapped_model, rows)
+            cache[unwrapped_model] = (attn_impl, template)
+        else:
+            template = cached[1]
+        return None if template is None else dict(template)
+
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
-        backbone = hidden_state_backbone(unwrapped_model)
+        backbone = self._packed_backbone(unwrapped_model)
         hidden = backbone(
             input_ids=rows.input_ids,
-            attention_mask=None,
+            attention_mask=self._packed_attention_mask(unwrapped_model, rows),
             position_ids=rows.position_ids,
             use_cache=False,
             **rows.kwargs,
@@ -532,13 +559,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
         ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
         drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
         embeddings = getattr(self, "_output_embeddings", None)
         if embeddings is None:
             embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
-        if base not in embeddings:
-            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
-        return embeddings[base]
+        if unwrapped_model not in embeddings:
+            base = base_transformers_model(unwrapped_model)
+            embeddings[unwrapped_model] = resolve_output_embedding(base, self._head_transform(base))
+        return embeddings[unwrapped_model]
 
 
 def _tp_gathered_output_head(model) -> torch.nn.Module | None:

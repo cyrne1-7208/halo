@@ -29,6 +29,7 @@ from halo.models.attention.masked_matmul import warm_masked_matmul_kernels
 from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
 from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
+from halo.models.families.qwen3 import warm_qwen3_kernels
 from halo.models.introspection.config_access import set_config_field_run_scoped
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.load_coordination import joined_node_load
@@ -194,14 +195,15 @@ def _warm_frozen_bank_kernels(model: torch.nn.Module) -> None:
 
 
 def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> None:
-    """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels and the fused dequant of frozen expert
-    banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
-    join and raises on every rank."""
+    """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels, Qwen3's compiled QK-norm and RoPE and the
+    fused dequant of frozen expert banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use;
+    any other failure reaches the join and raises on every rank."""
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),
         partial(warm_inkling2_relative_flex_kernels, model, dtype=dtype),
         partial(warm_masked_matmul_kernels, model, dtype=dtype),
+        partial(warm_qwen3_kernels, model, dtype=dtype),
         partial(_warm_frozen_bank_kernels, model),
     )
 

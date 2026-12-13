@@ -34,10 +34,6 @@ THIRD_PARTY_ROWS = {
         "read by NCCL in the SGLang server; the row exists because the SGLang image and docker-compose.sglang.yml must "
         "pre-set it"
     ),
-    "PYTORCH_CUDA_ALLOC_CONF": (
-        "read by PyTorch's CUDA caching allocator; the row exists because the dense examples launch with "
-        "expandable segments and EP runs leave them off"
-    ),
 }
 
 _ENV_NAME = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")

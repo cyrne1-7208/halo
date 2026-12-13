@@ -364,7 +364,7 @@ def _run_script(
     monkeypatch.setattr(offline_script, "load_script_datasets", lambda *a, **k: (splits, False))
     for module in (data_setup, offline_script):
         monkeypatch.setattr(module, "probe_checkpoint", lambda *a, **k: (checkpoint_config, vlm_checkpoint))
-    monkeypatch.setattr(offline_script, "default_padded_attn_implementation", lambda *a, **k: "sdpa")
+    monkeypatch.setattr(offline_script, "default_offline_grpo_attn_implementation", lambda *a, **k: "sdpa")
     monkeypatch.setattr(offline_script, "load_policy_model", load_policy)
     monkeypatch.setattr(offline_script, "configure_balancing_and_build_callbacks", lambda *a, **k: [])
     monkeypatch.setattr(offline_script, "OfflineGRPOTrainer", Trainer)

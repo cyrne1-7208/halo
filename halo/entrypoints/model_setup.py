@@ -29,6 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -122,6 +123,44 @@ def default_padded_attn_implementation(
     return flash_attention_2_in_place_of_fa4(
         f"FlashAttention-4's varlen kernels are not validated with {refused}, and this run's padded batches unpad "
         f"to them"
+    )
+
+
+def default_offline_grpo_attn_implementation(
+    model_config,
+    *,
+    sinks_reset: bool,
+    context_parallel: bool = False,
+    pipeline_parallel: bool = False,
+    is_vlm: bool = False,
+    checkpoint_config=None,
+) -> str | None:
+    """Attention request for Offline GRPO when the YAML pins none.
+
+    Offline GRPO's packed varlen scorer flattens text-only micro-batches into one varlen row with ``cu_seq_lens``. On
+    Hopper (where :func:`default_padded_attn_implementation` would pin ``sdpa``, whose cuDNN kernel is off), returning
+    ``None`` lets the loader pick ``flash_attention_3`` (or ``flash_attention_2``) where the checkpoint supports it,
+    unlocking packed varlen scoring and Hopper FA3. Every other case delegates to
+    :func:`default_padded_attn_implementation`."""
+    if model_config.attn_implementation:
+        return model_config.attn_implementation
+    if (
+        not is_vlm
+        and not context_parallel
+        and not pipeline_parallel
+        and sinks_reset
+        and env_flag("HALO_OFFLINE_GRPO_PACKED", True)
+        and preferred_flash_impl() == "flash_attention_3"
+    ):
+        if checkpoint_config is None:
+            checkpoint_config = fetch_checkpoint_config(model_config, tag="offline_grpo_attn_default")
+        if declares_attention_backends(checkpoint_config) and declares_flash_attention(checkpoint_config):
+            return None
+    return default_padded_attn_implementation(
+        model_config,
+        sinks_reset=sinks_reset,
+        context_parallel=context_parallel,
+        checkpoint_config=checkpoint_config,
     )
 
 
