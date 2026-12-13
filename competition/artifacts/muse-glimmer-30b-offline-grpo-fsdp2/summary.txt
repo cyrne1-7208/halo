@@ -1,0 +1,21 @@
+Muse Glimmer 30B Offline GRPO (muse-glimmer-30b-offline-grpo-fsdp2, 8x H200, Halo Hopper 1.3.1)
+Base commit: b9da225f323f6deb8153d9db6b7fc401abca8b73
+Head commit: b76ab38208bbe57bce8857ca9100476d16211515 (branch: opt-meta)
+Point: 4096x8 (seq 4k, batch 8), 100 steps, seed 42, same job (HF Jobs 6b1e974083f78225c4a29781)
+Note: 5 of 6 relaxed_repeats.py launches completed on the same 8x H200 node; final base-2 was
+      canceled at ~65% when the $150 prepaid HF coupon reached $0.00.
+
+Launch          Rate (samp/s/GPU)  Tok/s/GPU  Wall (s)  PeakAlloc   PeakRes  T_step1    T_win   Step1Loss  MeanLoss(2..100)  GradNorm1  MinStepped
+warm-up-head               4.4650     2251.3     419.5    101.99G   114.46G   225.4s   233.5s   -0.127391         -0.152208     1.3359         627
+warm-up-base               1.5494      781.2     638.2     94.83G   112.40G   113.7s   135.4s   -0.127336         -0.148388     1.3281         627
+base-1                     1.5426      777.8     649.0     94.83G   112.40G   122.2s   143.8s   -0.127336         -0.146515     1.3281         627
+head-1                     4.4517     2244.6     343.9    101.99G   114.46G   153.5s   161.6s   -0.127391         -0.147868     1.3359         627
+head-2                     4.4531     2245.3     335.5    101.99G   114.46G   145.2s   153.2s   -0.127391         -0.150683     1.3359         627
+
+Measured speedup (head median 4.4524 / base-1 1.5426): 2.8863x (+188.63%)
+All-base speedup (head median 4.4524 / base warm+1 median 1.5460): 2.8800x (+188.00%)
+batch_digests exact match across all 8 ranks x 100 steps (all 5 launches): True
+parameter_steps exact match vs base-1 (all 5 launches): True
+step1_loss rel diff (head vs base-1): 0.0437%
+step1_grad_norm base-1=1.3281, warm-up-base=1.3281, head-1=1.3359, head-2=1.3359
+mean_loss(2..100): base-1=-0.146515, warm-up-base=-0.148388, head-1=-0.147868, head-2=-0.150683
