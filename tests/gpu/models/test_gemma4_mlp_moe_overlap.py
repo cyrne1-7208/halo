@@ -4,6 +4,7 @@ layer bit for bit over a forward and backward, with and without reentrant checkp
 gather matches advanced indexing's CUDA backward to a bf16 rounding while timing both at the EP8 row's shape."""
 
 import importlib.util
+import os
 import time
 
 import torch
@@ -45,7 +46,15 @@ def _model_pass(layer_forward, *, checkpointing: bool):
 
 
 def check_overlap_matches_upstream(checkpointing: bool) -> None:
-    gemma4_patches.apply_gemma4_patches()
+    prev = os.environ.get("HALO_GEMMA4_OVERLAP_MLP_MOE")
+    os.environ["HALO_GEMMA4_OVERLAP_MLP_MOE"] = "1"
+    try:
+        gemma4_patches.apply_gemma4_patches()
+    finally:
+        if prev is None:
+            os.environ.pop("HALO_GEMMA4_OVERLAP_MLP_MOE", None)
+        else:
+            os.environ["HALO_GEMMA4_OVERLAP_MLP_MOE"] = prev
     patched = gemma4_modeling.Gemma4TextDecoderLayer.forward
     assert patched.__wrapped__ is gemma4_patches._decoder_layer_forward
     upstream = _upstream_layer_forward()

@@ -547,34 +547,71 @@ def _shared_prefix_flash_attention(
     scale: float,
     sliding_window: int | None,
 ) -> torch.Tensor | None:
-    """Two flash varlen calls over ``[prompt, chosen]`` and ``rejected -> [prompt, rejected]``, reassembled
-    functionally into ``[1, N, H, D]``."""
-    out_pc = _flash_varlen_attention(
-        query.index_select(-2, layout.pc_index),
-        key.index_select(-2, layout.pc_index),
-        value.index_select(-2, layout.pc_index),
-        (layout.cu_pc, layout.cu_pc, layout.max_pc, layout.max_pc),
-        scale,
-        sliding_window,
-    )
-    if out_pc is None:
+    """Two flash varlen calls over ``[prompt, chosen]`` and ``rejected -> [prompt, rejected]``, packing token-major
+    ``[N, H, D]`` views via ``split`` + ``cat`` (no atomic ``index_add_`` in backward and no redundant transpose copies)
+    and reassembling functionally into ``[1, N, H, D]``."""
+    kernel = _flash_varlen_kernel()
+    if kernel is None:
         return None
-    out_r = _flash_varlen_attention(
-        query.index_select(-2, layout.r_index),
-        key.index_select(-2, layout.pr_index),
-        value.index_select(-2, layout.pr_index),
-        (layout.cu_rq, layout.cu_rk, layout.max_rq, layout.max_rk),
-        scale,
-        sliding_window,
-    )
-    if out_r is None:
+    query, key, value = to_autocast_dtype(query, key, value)
+    if query.dtype not in (torch.bfloat16, torch.float16):
         return None
+    window = (-1, -1) if sliding_window is None else (sliding_window - 1, 0)
+
+    # Gemma 4's attention arrives as [1, H, N, D] transposed from token-major [1, N, H, D]; transpose(0, 1) restores
+    # contiguous [N, H, D] views so cat produces flash-ready buffers in one coalesced copy.
+    q_t = query[0].transpose(0, 1)
+    k_t = key[0].transpose(0, 1)
+    v_t = value[0].transpose(0, 1)
+
+    q_chunks = q_t.split(layout.pc_r_splits, dim=0)
+    k_pc_chunks = k_t.split(layout.pc_r_splits, dim=0)
+    v_pc_chunks = v_t.split(layout.pc_r_splits, dim=0)
+    k_chunks = k_t.split(layout.triple_splits, dim=0)
+    v_chunks = v_t.split(layout.triple_splits, dim=0)
+
+    n_pairs = len(layout.pair_lengths)
+    q_pc = torch.cat(q_chunks[0::2], dim=0)
+    q_r = torch.cat(q_chunks[1::2], dim=0)
+    k_pc = torch.cat(k_pc_chunks[0::2], dim=0)
+    v_pc = torch.cat(v_pc_chunks[0::2], dim=0)
+    k_pr = torch.cat([k_chunks[3 * i + j] for i in range(n_pairs) for j in (0, 2)], dim=0)
+    v_pr = torch.cat([v_chunks[3 * i + j] for i in range(n_pairs) for j in (0, 2)], dim=0)
+
+    out_pc = kernel(
+        q_pc,
+        k_pc,
+        v_pc,
+        cu_seqlens_q=layout.cu_pc,
+        cu_seqlens_k=layout.cu_pc,
+        max_seqlen_q=layout.max_pc,
+        max_seqlen_k=layout.max_pc,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+    )
+    out_pc = out_pc[0] if isinstance(out_pc, tuple) else out_pc
+
+    out_r = kernel(
+        q_r,
+        k_pr,
+        v_pr,
+        cu_seqlens_q=layout.cu_rq,
+        cu_seqlens_k=layout.cu_rk,
+        max_seqlen_q=layout.max_rq,
+        max_seqlen_k=layout.max_rk,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window,
+    )
+    out_r = out_r[0] if isinstance(out_r, tuple) else out_r
+
     parts = [
         part
-        for pair in zip(out_pc.split(layout.pc_splits, dim=1), out_r.split(layout.r_splits, dim=1), strict=True)
+        for pair in zip(out_pc.split(layout.pc_splits, dim=0), out_r.split(layout.r_splits, dim=0), strict=True)
         for part in pair
     ]
-    return torch.cat(parts, dim=1)
+    return torch.cat(parts, dim=0).unsqueeze(0)
 
 
 def _shared_prefix_matmul_global_attention(
@@ -584,26 +621,28 @@ def _shared_prefix_matmul_global_attention(
     layout: SharedPrefixLayout,
     scaling: float,
 ) -> torch.Tensor:
-    """Per-pair matmul attention for wide global heads packed as ``[prompt_i, chosen_i, rejected_i]``. Returns
-    ``[1, N, H, D]``."""
+    """Per-pair matmul attention for wide global heads packed as ``[prompt_i, chosen_i, rejected_i]``, sharing cached
+    causal masks across all global layers of a micro-batch. Returns ``[1, N, H, D]``."""
     parts: list[torch.Tensor] = []
     offset = 0
     for p, c, r in layout.pair_lengths:
-        pc_end = offset + p + c
+        pc_len = p + c
+        pc_end = offset + pc_len
         end = pc_end + r
+        mask_pc = layout.causal_mask(pc_len, pc_len, 0, query.device)
         parts.append(
             _matmul_global_attention(
                 query[:, :, offset:pc_end],
                 key[:, :, offset:pc_end],
                 value[:, :, offset:pc_end],
-                None,
+                mask_pc,
                 scaling,
-                is_causal=True,
+                is_causal=False,
             )
         )
         k_pr = torch.cat([key[:, :, offset : offset + p], key[:, :, pc_end:end]], dim=-2)
         v_pr = torch.cat([value[:, :, offset : offset + p], value[:, :, pc_end:end]], dim=-2)
-        mask_r = torch.ones((1, 1, r, p + r), dtype=torch.bool, device=query.device).tril(diagonal=p)
+        mask_r = layout.causal_mask(r, p + r, p, query.device)
         parts.append(
             _matmul_global_attention(
                 query[:, :, pc_end:end],

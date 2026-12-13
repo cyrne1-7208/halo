@@ -17,6 +17,63 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
+_COMPILE_OPTIONS = {"deterministic": True, "compile_threads": 1}
+_UPSTREAM_APPLY_ROTARY_POS_EMB = gemma4_modeling.apply_rotary_pos_emb
+
+
+def _rope_3d(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Single-tensor RoPE over ``[N, H, D]`` with ``[N, 1, D]`` trig tables (matching ``unsqueeze_dim=2`` on
+    ``[B, S, H, D]``)."""
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    rotated = torch.cat((-x2, x1), dim=-1)
+    return (x * cos) + (rotated * sin)
+
+
+_compiled_rope_3d = torch.compile(_rope_3d, dynamic=True, fullgraph=True, options=_COMPILE_OPTIONS)
+
+
+def _apply_rotary_pos_emb(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
+) -> torch.Tensor:
+    """Fused compiled RoPE for Gemma 4's CUDA ``[B, S, H, D]`` attention tensors, falling back to upstream eager
+    anywhere else (CPU, singleton token/head shapes that would specialize Dynamo, or non-contiguous views)."""
+    if (
+        x.is_cuda
+        and x.dim() == 4
+        and unsqueeze_dim == 2
+        and x.shape[0] * x.shape[1] > 1
+        and x.shape[2] > 1
+        and x.is_contiguous()
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+        and cos.shape[:2] == x.shape[:2]
+        and sin.shape[:2] == x.shape[:2]
+        and cos.shape[-1] == x.shape[-1]
+        and sin.shape[-1] == x.shape[-1]
+    ):
+        n_tokens = x.shape[0] * x.shape[1]
+        out = _compiled_rope_3d(
+            x.reshape(n_tokens, x.shape[2], x.shape[3]),
+            cos.reshape(n_tokens, 1, cos.shape[-1]),
+            sin.reshape(n_tokens, 1, sin.shape[-1]),
+        )
+        return out.view_as(x)
+    return _UPSTREAM_APPLY_ROTARY_POS_EMB(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+
+def _router_topk_normalize(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    router_probabilities = F.softmax(logits, dim=-1, dtype=torch.float32)
+    top_k_weights, top_k_index = torch.topk(router_probabilities, k=top_k, dim=-1)
+    top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+    return router_probabilities, top_k_weights, top_k_index
+
+
+_compiled_router_topk_normalize = torch.compile(
+    _router_topk_normalize, dynamic=True, fullgraph=True, options=_COMPILE_OPTIONS
+)
+
 
 @functools.cache
 def _side_stream(device_index: int) -> torch.cuda.Stream:
@@ -48,12 +105,16 @@ class _GatherPerExpertScale(torch.autograd.Function):
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``Gemma4TextRouter.forward`` (transformers ~5.26) with the per-expert scale read through
-    :class:`_GatherPerExpertScale`."""
+    :class:`_GatherPerExpertScale` and compiled softmax/topk normalization on CUDA."""
     hidden_states = self.norm(hidden_states)
     hidden_states = hidden_states * self.scale * self.scalar_root_size
-    router_probabilities = F.softmax(self.proj(hidden_states), dim=-1, dtype=torch.float32)
-    top_k_weights, top_k_index = torch.topk(router_probabilities, k=self.config.top_k_experts, dim=-1)
-    top_k_weights /= top_k_weights.sum(dim=-1, keepdim=True)
+    logits = self.proj(hidden_states)
+    if logits.is_cuda and logits.dim() >= 2 and logits.shape[0] > 1 and logits.is_contiguous():
+        router_probabilities, top_k_weights, top_k_index = _compiled_router_topk_normalize(
+            logits, self.config.top_k_experts
+        )
+    else:
+        router_probabilities, top_k_weights, top_k_index = _router_topk_normalize(logits, self.config.top_k_experts)
     top_k_weights = top_k_weights * _GatherPerExpertScale.apply(self.per_expert_scale, top_k_index)
     return router_probabilities, top_k_weights, top_k_index
 
@@ -125,16 +186,21 @@ def _decoder_layer_forward(
 
 
 def apply_gemma4_patches() -> None:
-    """Idempotent. ``HALO_GEMMA4_OVERLAP_MLP_MOE=0`` leaves upstream's decoder layer in place."""
+    """Idempotent. Applies fast router backward and fused compiled RoPE by default; ``HALO_GEMMA4_OVERLAP_MLP_MOE=1``
+    additionally runs the dense MLP on a side CUDA stream beside the routed experts."""
     router = gemma4_modeling.Gemma4TextRouter
     if router.forward is not _router_forward:
         verify_upstream_parameters(
             router.forward, tuple(inspect.signature(_router_forward).parameters), "_router_forward"
         )
         patch_layer_forward(router, _router_forward)
+    if env_flag("HALO_GEMMA4_FUSED_ROPE", True) and gemma4_modeling.apply_rotary_pos_emb is not _apply_rotary_pos_emb:
+        gemma4_modeling.apply_rotary_pos_emb = _apply_rotary_pos_emb
+        if is_global_main_process():
+            logger.info("Patched Gemma 4 apply_rotary_pos_emb with compiled fused RoPE on CUDA")
     layer = gemma4_modeling.Gemma4TextDecoderLayer
     patched = getattr(layer.forward, "__wrapped__", None) is _decoder_layer_forward
-    if patched or not env_flag("HALO_GEMMA4_OVERLAP_MLP_MOE", True):
+    if patched or not env_flag("HALO_GEMMA4_OVERLAP_MLP_MOE", False):
         return
     expected = tuple(inspect.signature(_decoder_layer_forward).parameters)
     verify_upstream_parameters(layer.forward, expected, "_decoder_layer_forward")

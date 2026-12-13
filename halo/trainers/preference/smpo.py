@@ -800,13 +800,54 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
         flat_logit_mean: torch.Tensor,
         seq_idx: torch.Tensor,
         num_chosen: int,
+        *,
+        total_chosen: int | None = None,
     ) -> dict[str, torch.Tensor]:
         flat_nll = -flat_logps
+        num_seqs = 2 * num_chosen
+        if total_chosen is not None:
+            # Contiguous [all chosen | all rejected] layout: slice directly without boolean-mask nonzero() host syncs.
+            chosen_logps_flat = flat_logps[:total_chosen]
+            rejected_logps_flat = flat_logps[total_chosen:]
+            if self.objective.lower_clip_percentile is not None and rejected_logps_flat.numel() > 0:
+                lower_bound = torch.quantile(
+                    rejected_logps_flat.detach().float(), self.objective.lower_clip_percentile
+                )
+                rejected_logps_flat = torch.where(
+                    rejected_logps_flat < lower_bound, lower_bound.to(rejected_logps_flat.dtype), rejected_logps_flat
+                )
+            if self.objective.upper_clip_percentile is not None and chosen_logps_flat.numel() > 0:
+                upper_bound = torch.quantile(chosen_logps_flat.detach().float(), self.objective.upper_clip_percentile)
+                chosen_logps_flat = torch.where(
+                    chosen_logps_flat > upper_bound, upper_bound.to(chosen_logps_flat.dtype), chosen_logps_flat
+                )
+            if self.objective.min_log_prob is not None:
+                rejected_logps_flat = torch.where(
+                    rejected_logps_flat < self.objective.min_log_prob, self.objective.min_log_prob, rejected_logps_flat
+                )
+            clipped_logps = torch.cat([chosen_logps_flat, rejected_logps_flat], dim=0)
+            ones = torch.ones_like(clipped_logps)
+            logp_sums = clipped_logps.new_zeros(num_seqs).scatter_add_(0, seq_idx, clipped_logps)
+            token_counts = clipped_logps.new_zeros(num_seqs).scatter_add_(0, seq_idx, ones)
+            seq_logps = cp_global_mean(logp_sums, token_counts, None)
+
+            chosen_nll = flat_nll[:total_chosen]
+            rejected_nll = flat_nll[total_chosen:]
+            total_rejected = flat_logps.numel() - total_chosen
+            zero = flat_logps.new_zeros((), dtype=torch.float32)
+            return {
+                "chosen_logps": seq_logps[:num_chosen],
+                "rejected_logps": seq_logps[num_chosen:],
+                "mean_chosen_logits": flat_logit_mean[:total_chosen].mean() if total_chosen > 0 else zero,
+                "mean_rejected_logits": flat_logit_mean[total_chosen:].mean() if total_rejected > 0 else zero,
+                "chosen_sft_loss": chosen_nll.mean() if total_chosen > 0 else zero,
+                "rejected_sft_loss": rejected_nll.mean() if total_rejected > 0 else zero,
+            }
+
         flat_mask = torch.ones_like(seq_idx, dtype=torch.bool)
         is_chosen = seq_idx < num_chosen
         clipped_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
 
-        num_seqs = 2 * num_chosen
         logp_sums = clipped_logps.new_zeros(num_seqs).scatter_add_(0, seq_idx, clipped_logps)
         token_counts = clipped_logps.new_zeros(num_seqs).scatter_add_(0, seq_idx, flat_mask.to(clipped_logps.dtype))
         seq_logps = cp_global_mean(logp_sums, token_counts, None)
@@ -904,9 +945,13 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
         num_chosen = len(pair_lengths)
         id_parts: list[torch.Tensor] = []
         pos_parts: list[torch.Tensor] = []
-        hidden_idx_parts: list[torch.Tensor] = []
-        target_parts: list[torch.Tensor] = []
-        seq_idx_parts: list[torch.Tensor] = []
+        c_hidden_parts: list[torch.Tensor] = []
+        r_hidden_parts: list[torch.Tensor] = []
+        c_target_parts: list[torch.Tensor] = []
+        r_target_parts: list[torch.Tensor] = []
+        c_seq_idx_parts: list[torch.Tensor] = []
+        r_seq_idx_parts: list[torch.Tensor] = []
+        total_chosen = 0
 
         offset = 0
         for i, (p, c, r) in enumerate(pair_lengths):
@@ -919,10 +964,10 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
             pos_parts.append(torch.arange(p, p + r, dtype=torch.long))
 
             # Chosen completion tokens: prompt's last token predicts c_tok[0], then c_tok[0..c-2] predict c_tok[1..c-1].
-            c_hidden = torch.arange(offset + p - 1, offset + p + c - 1, dtype=torch.long)
-            hidden_idx_parts.append(c_hidden)
-            target_parts.append(c_tok)
-            seq_idx_parts.append(torch.full((c,), i, dtype=torch.long))
+            c_hidden_parts.append(torch.arange(offset + p - 1, offset + p + c - 1, dtype=torch.long))
+            c_target_parts.append(c_tok)
+            c_seq_idx_parts.append(torch.full((c,), i, dtype=torch.long))
+            total_chosen += c
 
             # Rejected completion tokens: the same prompt's last token predicts r_tok[0], then r_tok[0..r-2] predict r_tok[1..r-1].
             r_hidden = (
@@ -935,16 +980,16 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
                     ]
                 )
             )
-            hidden_idx_parts.append(r_hidden)
-            target_parts.append(r_tok)
-            seq_idx_parts.append(torch.full((r,), num_chosen + i, dtype=torch.long))
+            r_hidden_parts.append(r_hidden)
+            r_target_parts.append(r_tok)
+            r_seq_idx_parts.append(torch.full((r,), num_chosen + i, dtype=torch.long))
             offset += p + c + r
 
         flat_ids = torch.cat(id_parts).unsqueeze(0)
         position_ids = torch.cat(pos_parts).unsqueeze(0).to(device=device, non_blocking=True)
-        hidden_index = torch.cat(hidden_idx_parts).to(device=device, non_blocking=True)
-        targets = torch.cat(target_parts)
-        seq_idx = torch.cat(seq_idx_parts).to(device=device, non_blocking=True)
+        hidden_index = torch.cat([*c_hidden_parts, *r_hidden_parts]).to(device=device, non_blocking=True)
+        targets = torch.cat([*c_target_parts, *r_target_parts])
+        seq_idx = torch.cat([*c_seq_idx_parts, *r_seq_idx_parts]).to(device=device, non_blocking=True)
 
         layout = build_shared_prefix_layout(pair_lengths, device)
         extra_kwargs = {"shared_prefix_layout": layout}
@@ -961,7 +1006,9 @@ class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTraine
             targets,
             extra_kwargs,
         )
-        return self._finalize_chunked_side_statistics(flat_logps, flat_logit_mean, seq_idx, num_chosen)
+        return self._finalize_chunked_side_statistics(
+            flat_logps, flat_logit_mean, seq_idx, num_chosen, total_chosen=total_chosen
+        )
 
     def _forward_two_copy_packed_chunked(
         self,

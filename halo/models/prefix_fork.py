@@ -1,21 +1,21 @@
-"""Shared-prefix token layout for preference pairs packed as ``[prompt_i, chosen_i, rejected_i]``: pre-built index
-tables and cumulative lengths so each attention layer runs chosen and rejected queries against the single prompt
-representation without per-layer host reads."""
+"""Shared-prefix token layout for preference pairs packed as ``[prompt_i, chosen_i, rejected_i]``: pre-built split
+sizes, cumulative bounds, and cached causal masks so each attention layer runs chosen and rejected queries against the
+single prompt representation without per-layer host reads or atomic scatter-add backwards."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 
 @dataclass(frozen=True)
 class SharedPrefixLayout:
-    """Indices and varlen cumulative bounds for a ``[1, N]`` sequence of ``(prompt, chosen, rejected)`` triples."""
+    """Split tables and varlen cumulative bounds for a ``[1, N]`` sequence of ``(prompt, chosen, rejected)`` triples."""
 
     pair_lengths: tuple[tuple[int, int, int], ...]
-    pc_index: torch.Tensor
-    r_index: torch.Tensor
-    pr_index: torch.Tensor
+    # Flat 3-way splits ``(P_0, C_0, R_0, P_1, C_1, R_1, ...)`` and 2-way splits ``(P_0+C_0, R_0, ...)``.
+    triple_splits: tuple[int, ...]
+    pc_r_splits: tuple[int, ...]
     cu_pc: torch.Tensor
     cu_rq: torch.Tensor
     cu_rk: torch.Tensor
@@ -25,6 +25,17 @@ class SharedPrefixLayout:
     pc_splits: tuple[int, ...]
     r_splits: tuple[int, ...]
     total_tokens: int
+    # Per-microbatch cache of global-attention ``tril`` masks, keyed by ``(q_len, kv_len, diagonal)``.
+    _mask_cache: dict[tuple[int, int, int], torch.Tensor] = field(default_factory=dict, repr=False, compare=False)
+
+    def causal_mask(self, q_len: int, kv_len: int, diagonal: int, device: torch.device) -> torch.Tensor:
+        """Cached ``[1, 1, q_len, kv_len]`` lower-triangular boolean mask shared across all wide global layers."""
+        key = (q_len, kv_len, diagonal)
+        mask = self._mask_cache.get(key)
+        if mask is None or mask.device != device:
+            mask = torch.ones((1, 1, q_len, kv_len), dtype=torch.bool, device=device).tril(diagonal=diagonal)
+            self._mask_cache[key] = mask
+        return mask
 
 
 def shared_prefix_global_score_bytes(
@@ -37,16 +48,16 @@ def shared_prefix_global_score_bytes(
 def build_shared_prefix_layout(
     pair_lengths: Sequence[tuple[int, int, int]], device: torch.device | str
 ) -> SharedPrefixLayout:
-    """Construct the flat gather indices and varlen cumulative lengths on CPU, then move to ``device`` once."""
+    """Construct the split tables and varlen cumulative lengths on CPU, then move the three small ``int32`` bounds
+    tensors to ``device`` once."""
     normalized = tuple((int(p), int(c), int(r)) for p, c, r in pair_lengths)
     if not normalized or any(p <= 0 or c <= 0 or r <= 0 for p, c, r in normalized):
         raise ValueError(
             f"SharedPrefixLayout requires at least one pair with strictly positive (prompt, chosen, rejected) lengths, "
             f"got {normalized}."
         )
-    pc_parts: list[torch.Tensor] = []
-    r_parts: list[torch.Tensor] = []
-    pr_parts: list[torch.Tensor] = []
+    triple_splits: list[int] = []
+    pc_r_splits: list[int] = []
     pc_splits: list[int] = []
     r_splits: list[int] = []
     pr_lengths: list[int] = []
@@ -54,10 +65,8 @@ def build_shared_prefix_layout(
     offset = 0
     for p, c, r in normalized:
         pc_len = p + c
-        pc_parts.append(torch.arange(offset, offset + pc_len, dtype=torch.long))
-        r_parts.append(torch.arange(offset + pc_len, offset + pc_len + r, dtype=torch.long))
-        pr_parts.append(torch.arange(offset, offset + p, dtype=torch.long))
-        pr_parts.append(torch.arange(offset + pc_len, offset + pc_len + r, dtype=torch.long))
+        triple_splits.extend((p, c, r))
+        pc_r_splits.extend((pc_len, r))
         pc_splits.append(pc_len)
         r_splits.append(r)
         pr_lengths.append(p + r)
@@ -69,9 +78,8 @@ def build_shared_prefix_layout(
 
     return SharedPrefixLayout(
         pair_lengths=normalized,
-        pc_index=torch.cat(pc_parts).to(device=device, non_blocking=True),
-        r_index=torch.cat(r_parts).to(device=device, non_blocking=True),
-        pr_index=torch.cat(pr_parts).to(device=device, non_blocking=True),
+        triple_splits=tuple(triple_splits),
+        pc_r_splits=tuple(pc_r_splits),
         cu_pc=cu_pc.to(device=device, non_blocking=True),
         cu_rq=cu_rq.to(device=device, non_blocking=True),
         cu_rk=cu_rk.to(device=device, non_blocking=True),

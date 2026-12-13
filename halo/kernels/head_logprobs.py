@@ -9,10 +9,21 @@ import torch
 
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
-# The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
-# leave the sweep launch-bound on large-vocabulary models.
-SEQ_TILE = 4096
+# The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); on >= 75 GiB GPUs we widen
+# the default sequence tile to 8192 (512 MiB) so 4k-8k row micro-batches read the 262k-vocab head weight once per pass.
+_DEFAULT_SEQ_TILE = 4096
+_LARGE_MEM_SEQ_TILE = 8192
+_LARGE_MEM_THRESHOLD_BYTES = 75 * 2**30
+SEQ_TILE = _DEFAULT_SEQ_TILE
 VOCAB_TILE = 16384
+
+
+def _effective_seq_tile(hidden: torch.Tensor) -> int:
+    if SEQ_TILE != _DEFAULT_SEQ_TILE or not hidden.is_cuda:
+        return SEQ_TILE
+    total_mem = torch.cuda.get_device_properties(hidden.device).total_memory
+    return _LARGE_MEM_SEQ_TILE if total_mem >= _LARGE_MEM_THRESHOLD_BYTES else SEQ_TILE
+
 
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
@@ -231,8 +242,9 @@ def _logprobs_forward(
     entropy = torch.zeros((n_rows,), device=hidden.device, dtype=torch.float32)
     logit_mean = torch.zeros((n_rows,), device=hidden.device, dtype=torch.float32)
 
-    for seq_start in range(0, n_rows, SEQ_TILE):
-        seq_end = min(seq_start + SEQ_TILE, n_rows)
+    seq_tile = _effective_seq_tile(hidden)
+    for seq_start in range(0, n_rows, seq_tile):
+        seq_end = min(seq_start + seq_tile, n_rows)
         target_logit, log_z_chunk, entropy_chunk, logit_mean_chunk = _online_softmax_tile(
             hidden[seq_start:seq_end],
             weight,
@@ -286,8 +298,9 @@ def _logprobs_backward(
     ]
     grad_logprobs = grad_logprobs.to(torch.float32)
 
-    for seq_start in range(0, n_rows, SEQ_TILE):
-        seq_end = min(seq_start + SEQ_TILE, n_rows)
+    seq_tile = _effective_seq_tile(hidden)
+    for seq_start in range(0, n_rows, seq_tile):
+        seq_end = min(seq_start + seq_tile, n_rows)
         hidden_chunk = hidden[seq_start:seq_end]
         targets_chunk, log_z_chunk, grad_chunk = (
             _rows(t, seq_start, seq_end) for t in (targets, log_z, grad_logprobs)

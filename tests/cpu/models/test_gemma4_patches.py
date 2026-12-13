@@ -147,6 +147,7 @@ def _model_pass(overrides: dict, *, checkpointing: bool):
 )
 def test_the_decoder_layer_patch_is_upstreams_layer(upstream_forwards, monkeypatch, overrides, checkpointing):
     # Both passes route through the patched router, so the layer forward is the only difference.
+    monkeypatch.setenv("HALO_GEMMA4_OVERLAP_MLP_MOE", "1")
     monkeypatch.setattr(gemma4_modeling.Gemma4TextRouter, "forward", _router_forward)
     expected_logits, expected_grads = _model_pass(overrides, checkpointing=checkpointing)
     apply_gemma4_patches()
@@ -160,7 +161,8 @@ def test_the_decoder_layer_patch_is_upstreams_layer(upstream_forwards, monkeypat
         assert grad is None or torch.equal(actual_grads[name], grad), name
 
 
-def test_apply_installs_each_patch_once(upstream_forwards):
+def test_apply_installs_each_patch_once(upstream_forwards, monkeypatch):
+    monkeypatch.setenv("HALO_GEMMA4_OVERLAP_MLP_MOE", "1")
     apply_gemma4_patches()
     layer_forward = gemma4_modeling.Gemma4TextDecoderLayer.forward
     apply_gemma4_patches()
