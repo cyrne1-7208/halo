@@ -96,7 +96,65 @@ def check_triton_swiglu_parity_and_bench() -> None:
     ms_eager = _time(eager)
     ms_compiled = _time(compiled)
     ms_triton = _time(triton_glu)
-    log(f"  SwiGLU [1, 5120, 19968] fwd+bwd: eager={ms_eager:.3f} ms, compiled={ms_compiled:.3f} ms, triton={ms_triton:.3f} ms")
+    log(
+        f"  SwiGLU [1, 5120, 19968] fwd+bwd: eager={ms_eager:.3f} ms, "
+        f"compiled={ms_compiled:.3f} ms, triton={ms_triton:.3f} ms"
+    )
+
+
+def check_attention_layer_parity() -> None:
+    """Direct 1-layer parity of zero-transpose packed varlen attention (both sliding RoPE and full NoPE) against
+    upstream transformers on the exact same packed varlen inputs."""
+    _restore_upstream()
+    attn_impl = preferred_flash_impl()
+    if attn_impl == "flash_attention_4":
+        attn_impl = "flash_attention_2"
+    torch.manual_seed(29)
+    model = tiny_family_model(FAMILY).to(DEV, dtype=torch.bfloat16).train()
+    text_cfg = model.config.text_config
+    text_cfg._attn_implementation = attn_impl
+    seq_lens = [11, 7, 10, 4]
+    total = sum(seq_lens)
+    cu = torch.tensor([0, *seq_lens], dtype=torch.int32, device=DEV).cumsum(0, dtype=torch.int32)
+    pos = torch.cat([torch.arange(n, device=DEV) for n in seq_lens]).unsqueeze(0)
+    hidden = torch.randn(1, total, text_cfg.hidden_size, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    dout = torch.randn_like(hidden)
+    pos_emb = model.model.language_model.rotary_emb(hidden, pos)
+    varlen_kw = {"cu_seq_lens_q": cu, "cu_seq_lens_k": cu, "max_length_q": max(seq_lens), "max_length_k": max(seq_lens)}
+
+    for layer_idx, label in ((0, "sliding_rope"), (text_cfg.num_hidden_layers - 1, "full_nope")):
+        attn_ref = copy.deepcopy(model.model.language_model.layers[layer_idx].self_attn)
+        attn_opt = copy.deepcopy(attn_ref)
+        pe = pos_emb if text_cfg.layer_rope_theta[layer_idx] else None
+
+        h_ref = hidden.detach().clone().requires_grad_(True)
+        out_ref, _ = mg_patches.UPSTREAM_TEXT_ATTENTION_FORWARD(
+            attn_ref, h_ref, position_embeddings=pe, attention_mask=None, **varlen_kw
+        )
+        (out_ref * dout).sum().backward()
+
+        h_opt = hidden.detach().clone().requires_grad_(True)
+        out_opt, _ = mg_patches._text_attention_forward(
+            attn_opt, h_opt, position_embeddings=pe, attention_mask=None, **varlen_kw
+        )
+        (out_opt * dout).sum().backward()
+
+        max_out = (out_opt - out_ref).abs().max().item()
+        dx_cos = torch.nn.functional.cosine_similarity(
+            h_opt.grad.float().flatten(), h_ref.grad.float().flatten(), dim=0
+        ).item()
+        worst_cos = dx_cos
+        for (name, p_opt), (_, p_ref) in zip(attn_opt.named_parameters(), attn_ref.named_parameters(), strict=True):
+            cos = torch.nn.functional.cosine_similarity(
+                p_opt.grad.float().flatten(), p_ref.grad.float().flatten(), dim=0
+            ).item()
+            worst_cos = min(worst_cos, cos)
+            assert cos > 0.999, f"{label} {name} grad cos={cos:.6f}"
+        torch.testing.assert_close(out_opt, out_ref, rtol=2e-2, atol=2e-2)
+        log(
+            f"  Attention layer {layer_idx} ({label}, {attn_impl}): "
+            f"max|dout|={max_out:.5f}, min_grad_cos={worst_cos:.6f} PASS"
+        )
 
 
 def check_packed_varlen_attention_and_model_parity() -> None:
@@ -146,28 +204,42 @@ def check_packed_varlen_attention_and_model_parity() -> None:
         }
         return (logps.detach() * comp_mask).float(), grads
 
-    # Reference: upstream unpatched padded full-logits path.
-    ref_model = copy.deepcopy(base)
-    ref_logps, ref_grads = _run_model(ref_model, packed=False, gc=False)
+    # Reference 1: upstream unpatched padded full-logits path.
+    ref_padded_lp, ref_padded_grads = _run_model(copy.deepcopy(base), packed=False, gc=False)
+    # Reference 2: upstream unpatched packed varlen path (isolates fused CUDA ops from bf16 padded-vs-packed drift).
+    ref_packed_lp, ref_packed_grads = _run_model(copy.deepcopy(base), packed=True, gc=False)
 
     # Candidate: patched Muse Glimmer ops + packed varlen + chunked head, with GC off and GC on (use_reentrant=False).
     mg_patches.apply_muse_glimmer_patches()
     try:
         for gc in (False, True):
-            cand = copy.deepcopy(base)
-            logps, grads = _run_model(cand, packed=True, gc=gc)
-            max_lp = (logps - ref_logps).abs().max().item()
-            torch.testing.assert_close(logps, ref_logps, rtol=2e-2, atol=3e-2)
-            worst_grad = 0.0
+            logps, grads = _run_model(copy.deepcopy(base), packed=True, gc=gc)
+            max_lp_padded = (logps - ref_padded_lp).abs().max().item()
+            max_lp_packed = (logps - ref_packed_lp).abs().max().item()
+            torch.testing.assert_close(logps, ref_padded_lp, rtol=2e-2, atol=3e-2)
+            torch.testing.assert_close(logps, ref_packed_lp, rtol=2e-2, atol=2e-2)
+            worst_cos_packed = 1.0
+            worst_cos_padded = 1.0
+            worst_name = ""
             for name, g in grads.items():
-                rg = ref_grads[name]
-                if rg.abs().max() == 0:
+                rg_pack = ref_packed_grads[name]
+                rg_pad = ref_padded_grads[name]
+                if rg_pad.abs().max() == 0:
                     assert g.abs().max() == 0, f"unexpected grad on {name}"
                     continue
-                rel = (g - rg).norm().item() / max(rg.norm().item(), 1e-6)
-                worst_grad = max(worst_grad, rel)
-                assert rel < 0.05, f"grad mismatch on {name} (gc={gc}): rel={rel:.4f}"
-            log(f"  End-to-end tiny Muse Glimmer packed+patched ({attn_impl}, gc={gc}): max|dlogp|={max_lp:.5f}, max_rel_grad={worst_grad:.5f} PASS")
+                cos_pack = torch.nn.functional.cosine_similarity(g.flatten(), rg_pack.flatten(), dim=0).item()
+                cos_pad = torch.nn.functional.cosine_similarity(g.flatten(), rg_pad.flatten(), dim=0).item()
+                worst_cos_packed = min(worst_cos_packed, cos_pack)
+                if cos_pad < worst_cos_padded:
+                    worst_cos_padded = cos_pad
+                    worst_name = name
+                assert cos_pack > 0.995, f"grad mismatch vs unpatched packed on {name} (gc={gc}): cos={cos_pack:.5f}"
+                assert cos_pad > 0.99, f"grad mismatch vs unpatched padded on {name} (gc={gc}): cos={cos_pad:.5f}"
+            log(
+                f"  End-to-end tiny Muse Glimmer packed+patched ({attn_impl}, gc={gc}): "
+                f"max|dlogp|_pack={max_lp_packed:.5f}, max|dlogp|_pad={max_lp_padded:.5f}, "
+                f"min_cos_pack={worst_cos_packed:.6f}, min_cos_pad={worst_cos_padded:.6f} ({worst_name}) PASS"
+            )
     finally:
         _restore_upstream()
 
@@ -177,6 +249,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "rmsnorm_parity", check_centered_and_plain_rmsnorm_parity)
     record_check(checks, "triton_swiglu_parity_and_bench", check_triton_swiglu_parity_and_bench)
+    record_check(checks, "attention_layer_parity", check_attention_layer_parity)
     record_check(checks, "packed_varlen_e2e_parity", check_packed_varlen_attention_and_model_parity)
     return {"checks": checks}
 

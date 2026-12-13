@@ -615,6 +615,7 @@ def apply_fsdp2_for_tp(
     dp_size: int,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    isolate_unused_vision: bool = False,
 ) -> bool:
     """Wrap the DP dimension of a TP run over ``device_mesh``, the one its params are sharded on; returns whether it
     ran. ``dp_size`` is the caller's ``data_parallel_size``, never ``world // tp_size``. ``ignored_params`` are EP

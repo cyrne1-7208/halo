@@ -321,7 +321,9 @@ class OfflineGRPOTrainer(
             {
                 "packed_scoring": self._packs_microbatches,
                 "token_scaled_checkpointing": token_scaled_checkpointing,
-                "isolate_unused_vision": self._fsdp_isolate_unused_vision and env_flag("HALO_FSDP_ISOLATE_VISION", True),
+                "isolate_unused_vision": (
+                    self._fsdp_isolate_unused_vision and env_flag("HALO_FSDP_ISOLATE_VISION", True)
+                ),
                 "fsdp_forward_prefetch": env_flag("HALO_FSDP_FORWARD_PREFETCH", True),
             },
             "Offline GRPO's packed scoring, token-scaled checkpointing and FSDP2 tuning",
