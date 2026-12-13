@@ -439,9 +439,19 @@ def _batch():
     }
 
 
-def test_a_micro_batch_counts_its_real_tokens_when_packed_and_its_grid_when_padded():
-    assert _stub_trainer(_packs_microbatches=True)._microbatch_tokens(_batch()) == 3 + 5 + 2 + 4
-    assert _stub_trainer()._microbatch_tokens(_batch()) == 2 * (5 + 4)
+def test_a_micro_batch_counts_its_real_tokens_when_packed_and_its_grid_when_padded(monkeypatch):
+    parent = next(cls for cls in OfflineGRPOTrainer.__mro__[1:] if "training_step" in vars(cls))
+    monkeypatch.setattr(parent, "training_step", lambda self, model, inputs, n=None: None)
+    assert _stub_trainer()._padded_microbatch_tokens(_batch()) == 2 * (5 + 4)
+    seen = []
+    plan = SimpleNamespace(observe_microbatch=lambda model, tokens: seen.append(tokens))
+    _stub_trainer(_token_scaled_checkpointing=plan, _pp_runner=None, _packs_microbatches=True).training_step(
+        None, _batch(), num_items_in_batch=torch.tensor(1.0)
+    )
+    _stub_trainer(_token_scaled_checkpointing=plan, _pp_runner=None, _packs_microbatches=False).training_step(
+        None, _batch(), num_items_in_batch=torch.tensor(1.0)
+    )
+    assert seen == [3 + 5 + 2 + 4, 2 * (5 + 4)]
 
 
 def test_the_training_step_hands_each_micro_batch_to_the_plan_before_its_forward(monkeypatch):
