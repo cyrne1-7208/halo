@@ -165,7 +165,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -176,19 +176,19 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
+builds_on:
+  - "https://github.com/whitecircle/halo/tree/b9da225f323f6deb8153d9db6b7fc401abca8b73"
+  - "https://huggingface.co/google/gemma-4-26B-A4B-it"
+  - "https://github.com/Dao-AILab/flash-attention"
+writeup: "https://huggingface.co/spaces/moon-lunetta/halo-opt-gemma-smpo"
 artifacts:
   - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/result.json"
   - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/report.txt"
   - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/job.log"
 agents:
   - {name: "Antigravity", model: "Google Antigravity"}
-  - {name: "Claude Code", model: "claude-opus / claude-sonnet"}
+  - {name: "Claude Code", model: "Claude Opus 5.5 / Sonnet 5.5"}
+  - {name: "Devin CLI", model: "SWE-2.1"}
 notes: >-
   Measured on Hugging Face Jobs (h200x8, NVIDIA H200 141 GiB, image Halo Hopper 1.3.1 / torch 2.11.0+cu130 /
   transformers 5.26.0) at commit 117f4bf9b7ac72f6e4c323caf7f6605f7f63ec13 (the final commit only adds competition
@@ -207,4 +207,7 @@ limitations: >-
 # Every value under `extra` is a quoted string.
 extra:
   model: "google/gemma-4-26B-A4B-it"
+  model_revision: "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+  dataset_revision: "78a6f00785946cd24276c5dd075f83a143a3b1e6"
   reference_row: "gemma4-26b-a4b-smpo-ep8"
+  measured_head: "117f4bf9b7ac72f6e4c323caf7f6605f7f63ec13"

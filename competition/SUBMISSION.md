@@ -9,6 +9,7 @@
 - Best-use tracks: none
 - Team lead: `@cyrne1-7208`
 - Branch of the public fork that holds the final code: `work`
+- Writeup: https://huggingface.co/spaces/moon-lunetta/halo-opt-gemma-smpo
 
 ## What changed and why
 
@@ -37,7 +38,9 @@ Requires **8× NVIDIA H200** GPUs on one node (Halo Hopper 1.3.1 image); ~7 minu
 
 ## What it builds on
 
-Nothing beyond Halo 1.3.1 (`b9da225f323f6deb8153d9db6b7fc401abca8b73`) and the libraries shipped in the official Halo Hopper 1.3.1 image (`torch`, `transformers`, `flash-attn`, `triton`).
+- White Circle Halo 1.3.1: https://github.com/whitecircle/halo/tree/b9da225f323f6deb8153d9db6b7fc401abca8b73
+- Gemma 4 26B-A4B-it: https://huggingface.co/google/gemma-4-26B-A4B-it
+- FlashAttention 3: https://github.com/Dao-AILab/flash-attention
 
 ## Limits
 
