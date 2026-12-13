@@ -9,6 +9,7 @@ import torch
 
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, register_flex_sliding_attention
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.segment_markers import SegmentMarkers
 from halo.trainers.preference.smpo import SMPOTrainer, _wide_global_heads
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -94,7 +95,7 @@ def _run_mode(
     trainer._use_packed_chunked_smpo = packed
     trainer._use_shared_prefix_smpo = shared_prefix
     trainer._wide_global_head_count = _wide_global_heads(model) if shared_prefix else 0
-    trainer._segment_markers = type(trainer._segment_markers)(seq_idx=False, cu_seq_lens=True)
+    trainer._segment_markers = SegmentMarkers(seq_idx=False, cu_seq_lens=True)
     trainer.accelerator = type("_Acc", (), {"unwrap_model": staticmethod(lambda m: m), "device": torch.device(DEV)})()
 
     model.zero_grad(set_to_none=True)
@@ -144,13 +145,14 @@ def check_parity(checkpointing: bool) -> None:
         log(f"  {label} gc={checkpointing}: loss_diff={loss_diff:.5f}, max_grad_cos_err={max_cos_err:.6f}")
 
 
-def main() -> None:
-    log(f"SMPO packed + shared-prefix Gemma 4 parity on {torch.cuda.get_device_name(0)}")
+@gpu_test_main(exact_world_size=1, prefix="smpo_shared_prefix", partial_state=False)
+def run(ctx) -> dict:
+    log(f"SMPO packed + shared-prefix Gemma 4 parity on {torch.cuda.get_device_name()}")
     checks: dict[str, bool] = {}
     for checkpointing in (False, True):
         record_check(checks, f"parity[gc={checkpointing}]", lambda gc=checkpointing: check_parity(gc))
-    gpu_test_main(checks)
+    return {"checks": checks}
 
 
 if __name__ == "__main__":
-    main()
+    run()
