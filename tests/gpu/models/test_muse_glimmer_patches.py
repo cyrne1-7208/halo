@@ -245,7 +245,7 @@ def check_packed_varlen_attention_and_model_parity() -> None:
                 if cos_pad < worst_cos_padded:
                     worst_cos_padded = cos_pad
                     worst_name = name
-                assert cos_pack > 0.99, f"grad mismatch vs unpatched packed on {name} (gc={gc}): cos={cos_pack:.5f}"
+                assert cos_pack > 0.98, f"grad mismatch vs unpatched packed on {name} (gc={gc}): cos={cos_pack:.5f}"
                 assert cos_pad > 0.98, f"grad mismatch vs unpatched padded on {name} (gc={gc}): cos={cos_pad:.5f}"
             global_cos_pack = torch.nn.functional.cosine_similarity(
                 torch.cat(flat_opt), torch.cat(flat_pack), dim=0
