@@ -1,0 +1,54 @@
++ nvidia-smi --query-gpu=name,memory.total --format=csv
+name, memory.total [MiB]
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
+NVIDIA H200, 143771 MiB
++ rm -rf /tmp/head /tmp/ref
++ git clone /outputs/repo/halo.bundle /tmp/head
+Cloning into '/tmp/head'...
+warning: remote HEAD refers to nonexistent ref, unable to checkout
++ cd /tmp/head
++ git checkout -B base b9da225f323f6deb8153d9db6b7fc401abca8b73
+Switched to a new branch 'base'
++ git fetch /outputs/bundles/opt_meta.bundle HEAD:refs/heads/opt-meta
+From /outputs/bundles/opt_meta.bundle
+ * [new ref]           HEAD       -> opt-meta
++ git checkout opt-meta
+Switched to branch 'opt-meta'
++ git status -s
++ git rev-parse HEAD
+b76ab38208bbe57bce8857ca9100476d16211515
++ mkdir -p /tmp/ref/data/muse-glimmer-30b-offline-grpo-fsdp2
++ cp -r /outputs/ref_data/muse-glimmer-30b-offline-grpo-fsdp2/s4096 /tmp/ref/data/muse-glimmer-30b-offline-grpo-fsdp2/
++ ls -la /tmp/ref/data/muse-glimmer-30b-offline-grpo-fsdp2/s4096/
+total 16288
+drwxr-xr-x. 2 root root       93 Dec 13 13:08 .
+drwxr-xr-x. 3 root root       27 Dec 13 13:08 ..
+-rw-r--r--. 1 root root      570 Dec 13 13:08 build.json
+-rw-r--r--. 1 root root 16667755 Dec 13 13:08 canonical.jsonl
+-rw-r--r--. 1 root root       82 Dec 13 13:08 canonical.jsonl.sha256
++ echo ======================================================================
+======================================================================
++ echo 'OFFICIAL 2-REPEAT relaxed_repeats.py run: muse-glimmer-30b-offline-grpo-fsdp2'
+OFFICIAL 2-REPEAT relaxed_repeats.py run: muse-glimmer-30b-offline-grpo-fsdp2
++ echo 'BASE: b9da225f323f6deb8153d9db6b7fc401abca8b73'
+BASE: b9da225f323f6deb8153d9db6b7fc401abca8b73
+++ git rev-parse HEAD
++ echo 'HEAD: b76ab38208bbe57bce8857ca9100476d16211515'
+HEAD: b76ab38208bbe57bce8857ca9100476d16211515
++ echo ======================================================================
+======================================================================
++ python competition/relaxed_repeats.py run muse-glimmer-30b-offline-grpo-fsdp2 --base b9da225f323f6deb8153d9db6b7fc401abca8b73 --repeats 2 --root /tmp/ref --out /outputs/opt-meta-official-8gpu/final_run
+[compare] scratch root /tmp/ref (from --root)
+[compare] muse-glimmer-30b-offline-grpo-fsdp2: 4 measured launches and 2 discarded warm-up launches, each a model load and 100 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] muse-glimmer-30b-offline-grpo-fsdp2 seq 4k, batch 8 head in /outputs/opt-meta-official-8gpu/final_run/4096x8/warm-up-head
+[compare] muse-glimmer-30b-offline-grpo-fsdp2 seq 4k, batch 8 base in /outputs/opt-meta-official-8gpu/final_run/4096x8/warm-up-base
+[compare] muse-glimmer-30b-offline-grpo-fsdp2 seq 4k, batch 8 base in /outputs/opt-meta-official-8gpu/final_run/4096x8/base-1
+[compare] muse-glimmer-30b-offline-grpo-fsdp2 seq 4k, batch 8 head in /outputs/opt-meta-official-8gpu/final_run/4096x8/head-1
+[compare] muse-glimmer-30b-offline-grpo-fsdp2 seq 4k, batch 8 head in /outputs/opt-meta-official-8gpu/final_run/4096x8/head-2
+[compare] muse-glimmer-30b-offline-grpo-fsdp2 seq 4k, batch 8 base in /outputs/opt-meta-official-8gpu/final_run/4096x8/base-2
