@@ -119,6 +119,7 @@ class OfflineGRPOTrainer(
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
     _token_scaled_checkpointing: TokenScaledCheckpointingCallback | None = None
+    _train_mode_model: nn.Module | None = None
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -460,7 +461,32 @@ class OfflineGRPOTrainer(
             )
         if self._token_scaled_checkpointing is not None:
             self._token_scaled_checkpointing.observe_microbatch(model, self._microbatch_tokens(inputs))
-        return super().training_step(model, inputs, num_items_in_batch)
+        if (
+            model is not None
+            and self._packs_microbatches
+            and getattr(model, "training", False)
+            and self._train_mode_model is model
+        ):
+            # HF Trainer.training_step calls model.train() unconditionally on every step, walking 2,000+ submodules
+            # of a composite VLM (~15 ms CPU/GPU idle) even when the model is already in training mode.
+            orig_train = model.train
+            had_instance_train = "train" in vars(model)
+
+            def _skip_redundant_train(mode: bool = True):
+                return model if mode else orig_train(mode)
+
+            model.train = _skip_redundant_train
+            try:
+                return super().training_step(model, inputs, num_items_in_batch)
+            finally:
+                if had_instance_train:
+                    model.train = orig_train
+                else:
+                    vars(model).pop("train", None)
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        if model is not None and getattr(model, "training", False):
+            self._train_mode_model = model
+        return loss
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
@@ -649,6 +675,7 @@ class OfflineGRPOTrainer(
         return [logps[valid].cpu() for logps, valid in zip(full_logps, full_valid, strict=True)]
 
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys: list[str] | None = None):
+        self._train_mode_model = None
         if self._pp_runner is not None:
             # compute_loss and its sign metrics need the full model, so the mixin drives the schedule.
             return self._pp_prediction_step(inputs, prediction_loss_only)

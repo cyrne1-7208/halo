@@ -18,6 +18,7 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.distributed.fsdp import fsdp2_param_groups
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
@@ -42,6 +43,7 @@ from halo.models.gradient_checkpointing_plan import (
     reject_unplannable_run,
     resolve_policy,
     scale_step_memory,
+    token_scaled_candidate_policies,
 )
 from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
@@ -408,6 +410,24 @@ class _RelaxedMicrobatch:
     every_n_layers: int
 
 
+def _fsdp_zero2_unsharded_bytes(model) -> int:
+    """Bytes of unsharded parameter buffers held across forward and backward by active FSDP2 ZeRO-2
+    (``reshard_after_forward=False``) groups. Called before ``zero_grad()`` so unused isolated media groups
+    (whose gradients stay ``None``) are excluded. These buffers stay constant regardless of micro-batch token count."""
+    if model is None:
+        return 0
+    total = 0
+    for group in fsdp2_param_groups(model):
+        if group.reshard_after_forward:
+            continue
+        if not any(fp.sharded_param.grad is not None for fp in group.fsdp_params):
+            continue
+        for fp in group.fsdp_params:
+            dtype = group.mp_policy.param_dtype or fp.sharded_param.dtype
+            total += fp.sharded_param.numel() * dtype.itemsize
+    return total
+
+
 class TokenScaledCheckpointingCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed, then before every later micro-batch take
     the least-recompute policy whose prediction, scaled from the measured step by the world's widest micro-batch token
@@ -428,16 +448,21 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
         self._static_bytes = 0
+        self._fsdp_zero2_bytes = 0
+        self._measured_model = None
         self._measured_tokens = 0
         self._measured: StepMemory | None = None
         self._budget = 0
         self._calibrated = False
         self._relaxed: _RelaxedMicrobatch | None = None
+        self._policies = token_scaled_candidate_policies(context.num_layers)
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self._steps_begun == MEASURE_STEP:
             self._static_bytes = self.reader.allocated()
+            self._fsdp_zero2_bytes = 0
+            self._measured_model = model
             self._probe = StepMemoryProbe(model, self.reader)
         elif self._measured is not None:
             self.reader.reset_peak()
@@ -460,7 +485,9 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
             safety=self.safety,
             retained_share=self.retained_share,
         )
-        every_n, predicted = resolve_policy(scaled, self.context.num_layers, self._budget, self.floor_index)
+        every_n, predicted = resolve_policy(
+            scaled, self.context.num_layers, self._budget, self.floor_index, policies=self._policies
+        )
         if every_n != 1 and (self._relaxed is None or predicted > self._relaxed.predicted):
             self._relaxed = _RelaxedMicrobatch(predicted, token_ratio, every_n)
         if every_n == self.every_n_layers:
@@ -478,6 +505,7 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
         if self._probe is not None:
             self._probe.mark_backward_end()
+            self._fsdp_zero2_bytes = _fsdp_zero2_unsharded_bytes(kwargs.get("model") or self._measured_model)
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
@@ -485,19 +513,26 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
                 self._observe_step_peak(state.global_step)
             return
         reading, self._probe = self._probe.close(), None
+        self._measured_model = None
         reject_across_ranks(
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
             "The token-scaled checkpointing plan's measurement",
         )
         self._measured = step_memory_across_ranks(reading)
-        # The world MIN: the larger each peak's share above it, the more a micro-batch's tokens move the prediction.
-        self._static_bytes = rank_min([self._static_bytes])[0]
+        # Constant memory: pre-forward footprint plus active FSDP2 ZeRO-2 unsharded weight buffers held across
+        # forward/backward. World MIN so any rank with more token-dependent memory governs scaling.
+        self._static_bytes = min(rank_min([self._static_bytes + self._fsdp_zero2_bytes])[0], self._measured.peak)
         self._budget = plan_budget_bytes(self._measured, self.total_device_bytes, self.context.ep_group_size)
         if is_global_main_process():
             gib = 2**30
+            zero2_note = (
+                f", including {self._fsdp_zero2_bytes / gib:.2f} GiB FSDP2 ZeRO-2 unsharded params"
+                if self._fsdp_zero2_bytes
+                else ""
+            )
             logger.info(
                 f"Token-scaled checkpointing measured step {state.global_step} at {self._measured_tokens} tokens: peak "
-                f"{self._measured.peak / gib:.2f} GiB ({self._static_bytes / gib:.2f} GiB before the forward), one "
+                f"{self._measured.peak / gib:.2f} GiB ({self._static_bytes / gib:.2f} GiB constant{zero2_note}), one "
                 f"layer's activations {self._measured.layer_recompute_bytes / gib:.3f} GiB, budget "
                 f"{self._budget / gib:.2f} GiB."
             )
@@ -537,10 +572,8 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
             self.retained_share, self.safety = MAX_RETAINED_SHARE, TOKEN_SCALED_SAFETY
             action = "drops its calibration"
         else:
-            self.floor_index = min(self.floor_index + 1, len(candidate_policies(self.context.num_layers)) - 1)
-            action = (
-                f"floors the policy at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
-            )
+            self.floor_index = min(self.floor_index + 1, len(self._policies) - 1)
+            action = f"floors the policy at every_n_layers={self._policies[self.floor_index]}"
         if is_global_main_process():
             gib = 2**30
             logger.warning(

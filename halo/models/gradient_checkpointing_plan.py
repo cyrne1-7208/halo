@@ -4,6 +4,7 @@ step. Policies replay the same forward, so losses and gradients match full check
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -16,8 +17,10 @@ from halo.models.introspection.unwrapping import base_transformers_model
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
-# step, so an EP group plans with more headroom than its measured step showed.
+# step, so an EP group plans with more headroom than its measured step showed. Under ``expandable_segments:True``
+# PyTorch reuses virtual segments without fixed-slab OOM fragmentation, allowing a tighter dense ceiling.
 DENSE_BUDGET_FRACTION = 0.85
+DENSE_EXPANDABLE_BUDGET_FRACTION = 0.90
 EP_BUDGET_FRACTION = 0.75
 # Headroom on a token-scaled prediction: the measured step's activations are priced this much above their token share.
 TOKEN_SCALED_SAFETY = 1.2
@@ -128,9 +131,12 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
 
 
 def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
-    """Under transformers' ``index % k == 0`` rule; 0 for off."""
+    """Under transformers' ``index % k == 0`` rule for ``k > 0``; ``0`` for off; negative ``-k`` unchecks every
+    ``k``-th layer (checkpoints ``index % k != 0``) for intermediate ratios between 50% and 100%."""
     if every_n_layers == CHECKPOINTING_OFF:
         return 0
+    if every_n_layers < 0:
+        return num_layers - -(-num_layers // -every_n_layers)
     return -(-num_layers // every_n_layers)
 
 
@@ -157,17 +163,52 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
+def token_scaled_candidate_policies(num_layers: int) -> list[int]:
+    """Policy ladder for :class:`~halo.callbacks.gradient_checkpointing_plan.TokenScaledCheckpointingCallback`.
+    Deep models (>=24 layers) include intermediate ratios between 50% (``2``) and 100% (``1``) checkpointing so the
+    first relaxed step can uncheck a subset of layers and calibrate the true retained activation share."""
+    base = candidate_policies(num_layers)
+    if num_layers < 24:
+        return base
+    policies = base[:-1]
+    checkpointed = checkpointed_layer_count(num_layers, policies[-1])
+    for k in (-3, -4, -6):
+        count = checkpointed_layer_count(num_layers, k)
+        if checkpointed < count < num_layers:
+            policies.append(k)
+            checkpointed = count
+    return [*policies, 1]
+
+
+def _expandable_segments_enabled() -> bool:
+    return "expandable_segments:true" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").lower()
+
+
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
-    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
+    if ep_group_size > 1:
+        device_share = int(total_device_bytes * EP_BUDGET_FRACTION) - step.non_torch_bytes
+        return device_share * step.peak // max(step.reserved_peak, step.peak)
+    if _expandable_segments_enabled():
+        device_share = int(total_device_bytes * DENSE_EXPANDABLE_BUDGET_FRACTION) - step.non_torch_bytes
+        frag_margin = min(max(step.reserved_peak - step.peak, 0) // 2, device_share // 20)
+        return max(device_share - frag_margin, 0)
+    device_share = int(total_device_bytes * DENSE_BUDGET_FRACTION) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 
-def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
+def resolve_policy(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    floor_index: int = 0,
+    *,
+    policies: list[int] | None = None,
+) -> tuple[int, int]:
     """The least-recompute policy from ``floor_index`` on whose predicted peak fits, with that prediction."""
-    for k in candidate_policies(num_layers)[floor_index:]:
+    ladder = candidate_policies(num_layers) if policies is None else policies
+    for k in ladder[floor_index:]:
         predicted = predict_peak(step, num_layers, k)
         if predicted <= budget_bytes or k == 1:
             return k, predicted
@@ -259,5 +300,10 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+        if every_n_layers == CHECKPOINTING_OFF:
+            layer.gradient_checkpointing = False
+        elif every_n_layers < 0:
+            layer.gradient_checkpointing = index % (-every_n_layers) != 0
+        else:
+            layer.gradient_checkpointing = index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)

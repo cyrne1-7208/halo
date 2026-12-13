@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.kernels import head_logprobs as head_lp
 from halo.kernels.fused_glu import GluCombine
 from halo.models.attention.selection import preferred_flash_impl
 from halo.models.families import muse_glimmer as mg_patches
@@ -264,6 +265,68 @@ def check_packed_varlen_attention_and_model_parity() -> None:
         _restore_upstream()
 
 
+def check_head_logprobs_direct_bf16_weight_grad_and_bench() -> None:
+    """Verify single-seq-tile direct bf16 grad_weight + VOCAB_TILE=32768 matches multi-tile fp32 accumulation, and
+    benchmark at Muse Glimmer 30B completion shape [2800, 6656] x 202048."""
+    torch.manual_seed(3)
+    n_rows, hidden_dim, vocab = 2800, 6656, 202048
+    hidden = torch.randn(n_rows, hidden_dim, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(vocab, hidden_dim, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    targets = torch.randint(0, vocab, (n_rows,), device=DEV)
+    grad_out = torch.randn(n_rows, device=DEV, dtype=torch.float32)
+
+    # Reference: force multi-tile fp32 grad_weight path (SEQ_TILE=1400, VOCAB_TILE=16384).
+    old_seq, old_vocab = head_lp.SEQ_TILE, head_lp.VOCAB_TILE
+    try:
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = 1400, 16384
+        lp_ref, _ = head_lp.chunked_head_logprobs(
+            hidden, weight, targets, None, 1.0, logit_scale=0.196116, softcap=20.0
+        )
+        dh_ref, dw_ref = torch.autograd.grad(lp_ref, (hidden, weight), grad_out)
+    finally:
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = old_seq, old_vocab
+
+    # Candidate: wide tiles (8192 x 32768) + direct bf16 grad_weight.
+    torch.cuda.reset_peak_memory_stats()
+    base_mem = torch.cuda.memory_allocated()
+    lp_opt, _ = head_lp.chunked_head_logprobs(hidden, weight, targets, None, 1.0, logit_scale=0.196116, softcap=20.0)
+    dh_opt, dw_opt = torch.autograd.grad(lp_opt, (hidden, weight), grad_out)
+    peak_opt_gib = (torch.cuda.max_memory_allocated() - base_mem) / 2**30
+
+    torch.testing.assert_close(lp_opt, lp_ref, rtol=1e-4, atol=1e-4)
+    dh_cos = torch.nn.functional.cosine_similarity(dh_opt.float().flatten(), dh_ref.float().flatten(), dim=0).item()
+    dw_cos = torch.nn.functional.cosine_similarity(dw_opt.float().flatten(), dw_ref.float().flatten(), dim=0).item()
+    assert dh_cos > 0.9999 and dw_cos > 0.9999, f"head_logprobs grad mismatch: dh_cos={dh_cos}, dw_cos={dw_cos}"
+
+    def _bench(seq_t, vocab_t):
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = seq_t, vocab_t
+        for _ in range(2):
+            lp, _ = head_lp.chunked_head_logprobs(
+                hidden, weight, targets, None, 1.0, logit_scale=0.196116, softcap=20.0
+            )
+            torch.autograd.grad(lp, (hidden, weight), grad_out)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(5):
+            lp, _ = head_lp.chunked_head_logprobs(
+                hidden, weight, targets, None, 1.0, logit_scale=0.196116, softcap=20.0
+            )
+            torch.autograd.grad(lp, (hidden, weight), grad_out)
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 1e3 / 5
+
+    try:
+        ms_wide = _bench(old_seq, old_vocab)
+        ms_old = _bench(4095, 16383)
+    finally:
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = old_seq, old_vocab
+    log(
+        f"  head_logprobs [2800, 6656]x202k: old_fp32_tile={ms_old:.2f} ms, "
+        f"wide_direct_bf16={ms_wide:.2f} ms (peak_delta={peak_opt_gib:.2f} GiB, "
+        f"dh_cos={dh_cos:.6f}, dw_cos={dw_cos:.6f}) PASS"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_patches", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -271,6 +334,7 @@ def run(ctx) -> dict:
     record_check(checks, "triton_swiglu_parity_and_bench", check_triton_swiglu_parity_and_bench)
     record_check(checks, "attention_layer_parity", check_attention_layer_parity)
     record_check(checks, "packed_varlen_e2e_parity", check_packed_varlen_attention_and_model_parity)
+    record_check(checks, "head_logprobs_direct_bf16", check_head_logprobs_direct_bf16_weight_grad_and_bench)
     return {"checks": checks}
 
 

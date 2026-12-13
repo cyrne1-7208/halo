@@ -439,13 +439,37 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
         )
 
+    def _packed_backbone(self, unwrapped_model):
+        """Cached per model instance so each step avoids re-walking every submodule through accelerate's unwrapper."""
+        cache = getattr(self, "_packed_backbones", None)
+        if cache is None:
+            cache = self._packed_backbones = weakref.WeakKeyDictionary()
+        if unwrapped_model not in cache:
+            cache[unwrapped_model] = hidden_state_backbone(unwrapped_model)
+        return cache[unwrapped_model]
+
+    def _packed_attention_mask(self, unwrapped_model, rows):
+        if "cu_seq_lens_q" not in rows.kwargs:
+            return None
+        attn_impl = effective_attn_implementation(unwrapped_model.config)
+        cache = getattr(self, "_packed_mask_templates", None)
+        if cache is None:
+            cache = self._packed_mask_templates = weakref.WeakKeyDictionary()
+        cached = cache.get(unwrapped_model)
+        if cached is None or cached[0] != attn_impl:
+            template = packed_attention_mask(unwrapped_model, rows)
+            cache[unwrapped_model] = (attn_impl, template)
+            return template
+        template = cached[1]
+        return None if template is None else dict(template)
+
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
-        backbone = hidden_state_backbone(unwrapped_model)
+        backbone = self._packed_backbone(unwrapped_model)
         hidden = backbone(
             input_ids=rows.input_ids,
-            attention_mask=packed_attention_mask(unwrapped_model, rows),
+            attention_mask=self._packed_attention_mask(unwrapped_model, rows),
             position_ids=rows.position_ids,
             use_cache=False,
             **rows.kwargs,
@@ -535,13 +559,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Resolved once per model, as the resolution walks its module tree. Raises on a PEFT layer on the head that
         ``HeadProjector`` does not reproduce (a LoRA variant such as DoRA). Held weakly, so a reference model the run
         drops takes its head with it."""
-        base = base_transformers_model(unwrapped_model)
         embeddings = getattr(self, "_output_embeddings", None)
         if embeddings is None:
             embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
-        if base not in embeddings:
-            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
-        return embeddings[base]
+        if unwrapped_model not in embeddings:
+            base = base_transformers_model(unwrapped_model)
+            embeddings[unwrapped_model] = resolve_output_embedding(base, self._head_transform(base))
+        return embeddings[unwrapped_model]
 
 
 def _tp_gathered_output_head(model) -> torch.nn.Module | None:

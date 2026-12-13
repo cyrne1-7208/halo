@@ -26,13 +26,16 @@ from halo.models.gradient_checkpointing_plan import (
     TOKEN_SCALED_SAFETY,
     PlanContext,
     StepMemory,
+    apply_checkpointing_policy,
     calibrate_retained_share,
     candidate_policies,
     checkpointed_layer_count,
+    plan_budget_bytes,
     plan_layers,
     predict_peak,
     resolve_policy,
     scale_step_memory,
+    token_scaled_candidate_policies,
 )
 from halo.trainers.grpo.offline import trainer as offline_trainer
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -526,6 +529,90 @@ def test_the_trainer_adds_the_callback_it_builds(monkeypatch):
     )
     trainer._configure_token_scaled_checkpointing(is_vlm=False)
     assert added == [built] and trainer._token_scaled_checkpointing is built
+
+
+def test_deep_model_token_scaled_ladder_adds_intermediate_policies_and_applies_cleanly():
+    ladder = token_scaled_candidate_policies(52)
+    assert ladder == [0, 8, 4, 3, 2, -3, -4, -6, 1]
+    counts = [checkpointed_layer_count(52, k) for k in ladder]
+    assert counts == [0, 7, 13, 18, 26, 34, 39, 43, 52]
+    assert counts == sorted(set(counts))
+
+    model = _model()
+    for k in (-3, -4):
+        applied_count = apply_checkpointing_policy(model, k)
+        assert applied_count == checkpointed_layer_count(LAYERS, k)
+        assert _checkpointed(model) == applied_count
+
+
+def test_expandable_segments_budget_avoids_multiplicative_fragmentation_haircut(monkeypatch):
+    step = StepMemory(
+        peak=84 * 2**30,
+        head_phase_peak=84 * 2**30,
+        backward_peak=84 * 2**30,
+        layer_recompute_bytes=1 * 2**30,
+        layer_input_bytes=0,
+        reserved_peak=96 * 2**30,
+        non_torch_bytes=4 * 2**30,
+    )
+    total = 140 * 2**30
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    default_budget = plan_budget_bytes(step, total, ep_group_size=1)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    expandable_budget = plan_budget_bytes(step, total, ep_group_size=1)
+    assert expandable_budget > default_budget + 10 * 2**30
+    assert expandable_budget < int(total * 0.90)
+
+
+def test_fsdp_zero2_static_bytes_prevents_over_scaling_constant_unsharded_weights(monkeypatch):
+    # Simulates Muse Glimmer 30B on 8x H200: 21 GiB pre-forward + 52 GiB ZeRO-2 unsharded params = 73 GiB constant.
+    gib = 2**30
+    step = StepMemory(
+        peak=84 * gib,
+        head_phase_peak=84 * gib,
+        backward_peak=84 * gib,
+        layer_recompute_bytes=int(1.25 * gib),
+        layer_input_bytes=0,
+        reserved_peak=96 * gib,
+        non_torch_bytes=4 * gib,
+    )
+    ctx = PlanContext(**{**CONTEXT.__dict__, "num_layers": 52})
+    reader = MemoryReader(
+        allocated=lambda: 21 * gib,
+        peak=lambda: step.peak,
+        reserved_peak=lambda: step.reserved_peak,
+        reset_peak=lambda: None,
+        non_torch=lambda: step.non_torch_bytes,
+    )
+
+    class _Probe:
+        def __init__(self, model, r):
+            pass
+
+        def mark_backward_end(self):
+            pass
+
+        def close(self):
+            return step
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setattr(plan_callback, "StepMemoryProbe", _Probe)
+    monkeypatch.setattr(plan_callback, "_fsdp_zero2_unsharded_bytes", lambda model: 52 * gib)
+    applied_policies = []
+    monkeypatch.setattr(
+        plan_callback,
+        "apply_checkpointing_policy",
+        lambda model, k: applied_policies.append(k) or checkpointed_layer_count(52, k),
+    )
+
+    cb = TokenScaledCheckpointingCallback(ctx, total_device_bytes=140 * gib, reader=reader)
+    _step(cb, None, 1, 5500)
+    _step(cb, None, 2, 5500)
+    assert cb._static_bytes == 73 * gib
+    # Step 3 should relax immediately (not stay stuck at 1) so calibration runs!
+    _step(cb, None, 3, 5500)
+    assert cb.every_n_layers != 1 and applied_policies, f"expected relaxation on step 3, got {cb.every_n_layers}"
+    assert cb._calibrated is True
 
 
 if __name__ == "__main__":
