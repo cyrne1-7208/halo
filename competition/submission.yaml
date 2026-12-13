@@ -186,7 +186,7 @@ artifacts:
   - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/report.txt"
   - "competition/artifacts/gemma4-26b-a4b-smpo-ep8/job.log"
 agents:
-  - {name: "Antigravity", model: "Google Antigravity"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
   - {name: "Claude Code", model: "Claude Opus 5.5 / Sonnet 5.5"}
   - {name: "Devin CLI", model: "SWE-2.1"}
 notes: >-
