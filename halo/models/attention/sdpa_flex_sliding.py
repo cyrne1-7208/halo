@@ -406,9 +406,10 @@ def _packed_varlen_kwargs(
         and is_causal is not False
         and dropout == 0.0
         and kwargs.get("dropout", 0.0) == 0.0
-        and query.shape[0] == 1
-        and query.shape[-2] == key.shape[-2]
+        and query.shape[0] == key.shape[0] == value.shape[0] == 1
+        and query.shape[-2] == key.shape[-2] == value.shape[-2]
         and query.shape[-1] == key.shape[-1] == value.shape[-1]
+        and key.shape[1] == value.shape[1]
         and kwargs.get("cu_seq_lens_q") is not None
         and kwargs.get("max_length_q") is not None
         and not kwargs.get("output_attentions", False)
@@ -437,7 +438,10 @@ def _flash_varlen_attention(
     """The documents of a ``[1, H, N, D]`` row on a flash varlen kernel, which keeps a sliding window's tiles and a
     document's alone. Returns ``[1, N, H, D]``, ``None`` where no kernel takes the call."""
     kernel = _flash_varlen_kernel()
-    if kernel is None or query.dtype not in (torch.bfloat16, torch.float16):
+    if kernel is None:
+        return None
+    query, key, value = to_autocast_dtype(query, key, value)
+    if query.dtype not in (torch.bfloat16, torch.float16):
         return None
     cu_q, cu_k, max_q, max_k = varlen
     q, k, v = (tensor[0].transpose(0, 1).contiguous() for tensor in (query, key, value))

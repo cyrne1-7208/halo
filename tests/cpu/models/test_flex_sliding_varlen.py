@@ -65,6 +65,30 @@ def test_a_flash_call_gets_the_documents_scale_and_window(monkeypatch, returns_t
     assert torch.equal(out, (query[0].transpose(0, 1) + 1)[None]), "the kernel's output, not its log-sum-exp"
 
 
+@pytest.mark.parametrize("fa3_available", [True, False], ids=["fa3", "fa2"])
+def test_the_kernel_resolver_prefers_fa3_and_falls_back_to_fa2(monkeypatch, fa3_available):
+    fa3, fa2 = object(), object()
+    calls = []
+
+    def flash_kernel(attn_impl):
+        calls.append(attn_impl)
+        if attn_impl == "flash_attention_3" and fa3_available:
+            return fa3
+        if attn_impl == "flash_attention_2":
+            return fa2
+        raise ImportError(attn_impl)
+
+    monkeypatch.setattr(sdpa_flex_sliding, "flash_kernel", flash_kernel)
+    resolver = sdpa_flex_sliding._flash_varlen_kernel
+    resolver.cache_clear()
+    try:
+        assert resolver() is (fa3 if fa3_available else fa2)
+    finally:
+        resolver.cache_clear()
+    expected = ["flash_attention_3"] if fa3_available else ["flash_attention_3", "flash_attention_2"]
+    assert calls == expected
+
+
 def test_the_key_side_defaults_to_the_query_side(monkeypatch):
     kernel = _RecordingKernel(False)
     monkeypatch.setattr(sdpa_flex_sliding, "_flash_varlen_kernel", lambda: kernel)
@@ -95,6 +119,19 @@ def test_a_zero_softcap_is_no_softcap(monkeypatch):
     _call(query, key, value, sliding_window=4, softcap=0.0)
 
     assert len(kernel.calls) == 1
+
+
+def test_mixed_inputs_reach_the_flash_kernel_in_the_autocast_dtype(monkeypatch):
+    kernel = _RecordingKernel(False)
+    monkeypatch.setattr(sdpa_flex_sliding, "_flash_varlen_kernel", lambda: kernel)
+    query, key = (_row(heads, 16, torch.float32) for heads in (HEADS, KV_HEADS))
+    value = _row(KV_HEADS, 16)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        _call(query, key, value, sliding_window=4)
+
+    (call,) = kernel.calls
+    assert (call["q"].dtype, call["k"].dtype, call["v"].dtype) == (torch.bfloat16,) * 3
 
 
 def test_the_opt_out_keeps_the_call_off_the_varlen_kernel(monkeypatch):
@@ -145,32 +182,94 @@ def test_fp32_and_a_missing_kernel_refuse_unmasked_varlen(monkeypatch):
         _call(*half, sliding_window=4)
 
 
-class _PerDocumentKernel:
-    """``_VarlenCausalAttention`` on the math path: causal attention within each ``cu_seqlens`` document over
-    ``[1, N, H, D]`` tokens, which autograd differentiates."""
+def _document_mask(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    """The block-diagonal causal mask of one flattened row, ``[N, N]``."""
+    total = cu_seqlens[-1].item()
+    lengths = cu_seqlens.diff()
+    document = torch.repeat_interleave(torch.arange(lengths.numel()), lengths.to(torch.long))
+    positions = torch.arange(total) - cu_seqlens[document]
+    return (document[:, None] == document[None]) & (positions[None] <= positions[:, None])
 
-    calls: list[tuple[int, float]] = []
 
-    @classmethod
-    def apply(cls, query, key, value, cu_seqlens, max_len, scale):
-        cls.calls.append((max_len, scale))
-        bounds = cu_seqlens.tolist()
-        outputs = []
-        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
-            q, k, v = (t[:, start:end].transpose(1, 2) for t in (query, key, value))
-            outputs.append(F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale).transpose(1, 2))
-        return torch.cat(outputs, dim=1)
+def _dense_varlen_forward(
+    query,
+    key,
+    value,
+    bias,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    dropout_p,
+    custom_mask_type,
+    compute_log_sumexp=False,
+    *,
+    scale=None,
+):
+    """A CPU stand-in for the CUDA varlen mem-efficient forward: one dense block-diagonal causal pass."""
+    assert bias is None and dropout_p == 0.0
+    assert custom_mask_type == sdpa_flex_sliding._CAUSAL_FROM_TOP_LEFT
+    assert torch.equal(cu_seqlens_q, cu_seqlens_k) and max_seqlen_q == max_seqlen_k
+    assert max_seqlen_q == int(cu_seqlens_q.diff().max()) and compute_log_sumexp
+    q, k, v = (tensor[0].transpose(0, 1) for tensor in (query, key, value))
+    scores = (q @ k.transpose(1, 2)) * scale
+    scores = scores.masked_fill(~_document_mask(cu_seqlens_q), float("-inf"))
+    logsumexp = torch.logsumexp(scores, dim=-1)
+    probs = torch.softmax(scores, dim=-1)
+    out = (probs @ v).transpose(0, 1).unsqueeze(0)
+    empty = torch.empty(0, dtype=torch.int64, device=query.device)
+    return out, logsumexp.unsqueeze(0), empty, empty, max_seqlen_q, max_seqlen_k
+
+
+def _dense_varlen_backward(
+    grad_out,
+    query,
+    key,
+    value,
+    bias,
+    out,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    logsumexp,
+    dropout_p,
+    philox_seed,
+    philox_offset,
+    custom_mask_type,
+    bias_requires_grad,
+    *,
+    scale=None,
+):
+    """The matching stand-in backward, computed densely over the same block-diagonal causal mask."""
+    assert bias is None and dropout_p == 0.0 and not bias_requires_grad
+    assert custom_mask_type == sdpa_flex_sliding._CAUSAL_FROM_TOP_LEFT
+    assert torch.equal(cu_seqlens_q, cu_seqlens_k) and max_seqlen_q == max_seqlen_k
+    q, k, v, grad = (tensor[0].transpose(0, 1) for tensor in (query, key, value, grad_out))
+    scores = (q @ k.transpose(1, 2)) * scale
+    scores = scores.masked_fill(~_document_mask(cu_seqlens_q), float("-inf"))
+    probs = torch.exp(scores - logsumexp[0, :, :, None])
+    grad_probs = grad @ v.transpose(1, 2)
+    grad_scores = probs * (grad_probs - (grad_probs * probs).sum(dim=-1, keepdim=True)) * scale
+    grads = (
+        grad_scores @ k,
+        grad_scores.transpose(1, 2) @ q,
+        probs.transpose(1, 2) @ grad,
+    )
+    return *(tensor.transpose(0, 1).unsqueeze(0).contiguous() for tensor in grads), None
 
 
 @pytest.mark.parametrize("scale", [1.0, 0.25])
 def test_wide_global_heads_match_per_document_causal_attention(monkeypatch, scale):
-    """The GQA repeat, the layout and the scale reach the kernel as a plain attention over each document would."""
-    monkeypatch.setattr(sdpa_flex_sliding, "_VarlenCausalAttention", _PerDocumentKernel)
-    _PerDocumentKernel.calls.clear()
+    """The kernel call, GQA repeat, layout and scale match plain causal attention over each document."""
+    monkeypatch.setattr(torch.ops.aten, "_efficient_attention_forward", _dense_varlen_forward)
+    monkeypatch.setattr(torch.ops.aten, "_efficient_attention_backward", _dense_varlen_backward)
     torch.manual_seed(0)
     dim = 2 * sdpa_flex_sliding.FLASH_MAX_HEAD_DIM
-    query, key, value = (_row(heads, dim, torch.float32, requires_grad=True) for heads in (HEADS, KV_HEADS, KV_HEADS))
-    upstream = torch.randn(1, TOTAL, HEADS, dim)
+    query, key, value = (
+        (_row(heads, dim, torch.float32) * 0.02).requires_grad_() for heads in (HEADS, KV_HEADS, KV_HEADS)
+    )
+    upstream = torch.randn(1, TOTAL, HEADS, dim) * 0.1
 
     out = sdpa_flex_sliding._varlen_causal_attention(query, key, value, (CU_SEQLENS, 9), scale)
     (out * upstream).sum().backward()
@@ -183,10 +282,9 @@ def test_wide_global_heads_match_per_document_causal_attention(monkeypatch, scal
     expected = torch.cat(expected, dim=2).transpose(1, 2)
     (expected * upstream).sum().backward()
 
-    assert _PerDocumentKernel.calls == [(9, scale)]
-    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
     for made, wanted in zip((query, key, value), reference, strict=True):
-        torch.testing.assert_close(made.grad, wanted.grad)
+        torch.testing.assert_close(made.grad, wanted.grad, rtol=1e-5, atol=1e-6)
 
 
 def test_a_wide_global_call_takes_the_per_document_path_and_a_wide_sliding_one_refuses(monkeypatch):

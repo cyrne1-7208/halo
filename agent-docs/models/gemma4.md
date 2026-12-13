@@ -18,6 +18,23 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
 
+### Dense MLP beside the routed experts
+
+`apply_gemma4_patches` (`halo/models/families/gemma4.py`, applied at load) replaces two upstream forwards:
+
+- `Gemma4TextDecoderLayer.forward` runs the dense branch (`pre_feedforward_layernorm`, `mlp`,
+  `post_feedforward_layernorm_1`) on a side stream while the router, the experts and their DeepEP dispatch and combine
+  run on the caller's stream; the two meet at the sum. The ops are created in upstream's order, so the forward and the
+  gradients are upstream's bit for bit. Autograd runs each backward op on its forward op's stream, so the dense
+  backward overlaps the expert backward too, and the gradient into the layer's input brings the side stream back
+  before FSDP2 reduces or reshards the layer. CUDA only; `HALO_GEMMA4_OVERLAP_MLP_MOE=0` keeps upstream's layer.
+- `Gemma4TextRouter.forward` reads `per_expert_scale[top_k_index]` through a gather whose backward scatters each
+  row into its own row of experts and sums the rows in fp32. Advanced indexing's backward sorts every selection and
+  sums each expert's run in one warp. Both sum in fp32 and round once, in different orders, so the scale's gradient
+  can differ from upstream's in the last bit.
+
+`tests/cpu/models/test_gemma4_patches.py` holds both to the upstream forwards.
+
 ### Precision flags
 
 Gemma 4's router sitting outside the EP layer changes how the precision flags behave:
