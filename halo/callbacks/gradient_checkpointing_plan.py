@@ -237,12 +237,16 @@ def build_plan_context(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
+    gradient_checkpointing: bool | None = None,
 ) -> PlanContext:
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
+    gc_enabled = (
+        bool(training_config.gradient_checkpointing) if gradient_checkpointing is None else gradient_checkpointing
+    )
     return PlanContext(
         num_layers=len(plan_layers(model)),
-        gradient_checkpointing=bool(training_config.gradient_checkpointing),
+        gradient_checkpointing=gc_enabled,
         every_n_layers_configured="every_n_layers" in gc_kwargs,
         offload=bool(gc_kwargs.get("offload", False)),
         pp_size=parallelism_config.pp_size,
@@ -465,7 +469,13 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
 
 
 def build_token_scaled_checkpointing_callback(
-    training_config, model, parallelism_config: ParallelismConfig, trainer_cls: type, *, multimodal_rows: bool
+    training_config,
+    model,
+    parallelism_config: ParallelismConfig,
+    trainer_cls: type,
+    *,
+    multimodal_rows: bool,
+    gradient_checkpointing: bool | None = None,
 ) -> TokenScaledCheckpointingCallback | None:
     """COLLECTIVE where it builds the callback: ``None`` off CUDA or where :func:`refusal_reasons` refuses the run (its
     rule on unpacked rows aside, as each micro-batch is priced by its own token count); else the callback, budgeted on
@@ -473,7 +483,13 @@ def build_token_scaled_checkpointing_callback(
     if not torch.cuda.is_available():
         return None
     context = build_plan_context(
-        training_config, model, parallelism_config, trainer_cls, packed_rows=True, multimodal_rows=multimodal_rows
+        training_config,
+        model,
+        parallelism_config,
+        trainer_cls,
+        packed_rows=True,
+        multimodal_rows=multimodal_rows,
+        gradient_checkpointing=gradient_checkpointing,
     )
     reasons = refusal_reasons(context)
     if reasons:

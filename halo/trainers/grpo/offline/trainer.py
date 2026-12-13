@@ -327,12 +327,15 @@ class OfflineGRPOTrainer(
             if not self._precompute_reference:
                 self.ref_model = self.accelerator.prepare_model(self.ref_model, evaluation_mode=True)
         self._cache_group_ids(train_dataset, eval_dataset)
+        # Capture before _configure_distributed_modes: _install_ep_gradient_checkpointing enables scoped GC on the
+        # wrapped modules and then clears args.gradient_checkpointing so HF Trainer does not reinstall bare GC.
+        gc_enabled = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
         self._warm_packed_scoring()
         if token_scaled_checkpointing:
-            self._configure_token_scaled_checkpointing(is_vlm=is_vlm)
+            self._configure_token_scaled_checkpointing(is_vlm=is_vlm, gradient_checkpointing_enabled=gc_enabled)
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -372,11 +375,18 @@ class OfflineGRPOTrainer(
         mask = torch.ones_like(ids)
         self._warm_scoring_forward(lambda model: self._get_per_token_logps(model, ids, mask, keep, {}))
 
-    def _configure_token_scaled_checkpointing(self, *, is_vlm: bool) -> None:
+    def _configure_token_scaled_checkpointing(
+        self, *, is_vlm: bool, gradient_checkpointing_enabled: bool | None = None
+    ) -> None:
         """Hand the layer policy to :class:`TokenScaledCheckpointingCallback`, unless the run checkpoints nothing or
         sets its own plan (``gradient_checkpointing_plan: auto``; an explicit ``every_n_layers`` the builder refuses).
         COLLECTIVE where the builder builds."""
-        if not self.args.gradient_checkpointing:
+        gc_enabled = (
+            bool(self.args.gradient_checkpointing)
+            if gradient_checkpointing_enabled is None
+            else gradient_checkpointing_enabled
+        )
+        if not gc_enabled:
             return
         if any(
             isinstance(callback, GradientCheckpointingPlanCallback) for callback in self.callback_handler.callbacks
@@ -388,6 +398,7 @@ class OfflineGRPOTrainer(
             self.parallelism_config,
             type(self),
             multimodal_rows=is_vlm,
+            gradient_checkpointing=gc_enabled,
         )
         if callback is not None:
             self.add_callback(callback)

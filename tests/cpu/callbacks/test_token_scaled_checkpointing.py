@@ -295,23 +295,31 @@ def test_the_training_step_hands_each_micro_batch_to_the_plan_before_its_forward
     assert seen == [14, "forward"]
 
 
-def _finishing_trainer(configured: list) -> OfflineGRPOTrainer:
+def _finishing_trainer(configured: list, *, clear_gc_during_wrap: bool = False) -> OfflineGRPOTrainer:
     """A trainer whose post-``Trainer`` setup runs only the settings' agreement and the checkpointing gate."""
+    args = SimpleNamespace(gradient_checkpointing=True)
     trainer = _stub_trainer(
+        args=args,
         model=SimpleNamespace(add_model_tags=lambda tags: None),
         ref_model=None,
         _precompute_reference=False,
     )
     for name in (
         "_cache_group_ids",
-        "_configure_distributed_modes",
         "_reject_unreproducible_chunked_head",
         "_verify_full_logits_fit",
         "_warm_packed_scoring",
         "_loss_logits_width",
     ):
-        setattr(trainer, name, lambda *args, **kwargs: None)
-    trainer._configure_token_scaled_checkpointing = lambda *, is_vlm: configured.append(is_vlm)
+        setattr(trainer, name, lambda *a, **kw: None)
+    trainer._configure_distributed_modes = (
+        (lambda: setattr(args, "gradient_checkpointing", False)) if clear_gc_during_wrap else (lambda: None)
+    )
+    trainer._configure_token_scaled_checkpointing = (
+        lambda *, is_vlm, gradient_checkpointing_enabled=None: configured.append(
+            (is_vlm, gradient_checkpointing_enabled)
+        )
+    )
     return trainer
 
 
@@ -323,7 +331,16 @@ def test_the_selective_checkpointing_knob_defaults_on_and_opts_out(monkeypatch, 
         monkeypatch.setenv("HALO_OFFLINE_GRPO_SELECTIVE_GC", value)
     configured = []
     _finishing_trainer(configured)._finish_offline_init(None, None, is_vlm=False)
-    assert configured == ([False] if configures else [])
+    assert configured == ([(False, True)] if configures else [])
+
+
+def test_selective_checkpointing_survives_ep_clearing_the_training_args_flag(monkeypatch):
+    monkeypatch.delenv("HALO_OFFLINE_GRPO_SELECTIVE_GC", raising=False)
+    configured = []
+    trainer = _finishing_trainer(configured, clear_gc_during_wrap=True)
+    trainer._finish_offline_init(None, None, is_vlm=False)
+    assert trainer.args.gradient_checkpointing is False
+    assert configured == [(False, True)]
 
 
 def test_the_trainer_leaves_an_explicit_plan_and_a_run_without_checkpointing_alone(monkeypatch):
