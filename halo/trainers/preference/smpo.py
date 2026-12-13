@@ -13,6 +13,7 @@
 takes raw message rows plus ``images``, processed in the collator, and excludes ``padding_free``, CP and PP."""
 
 import logging
+import weakref
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -29,6 +30,11 @@ from transformers import (
 from transformers.trainer_callback import TrainerCallback
 from transformers.trainer_utils import EvalLoopOutput
 
+from halo.callbacks.gradient_checkpointing_plan import (
+    GradientCheckpointingPlanCallback,
+    TokenScaledCheckpointingCallback,
+    build_token_scaled_checkpointing_callback,
+)
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.preference import SMPOConfig
 from halo.data.collators.collator_rules import reject_multi_document_rows
@@ -37,22 +43,44 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_preference_row, tokenize_vlm_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, next_token_logprobs, token_logprobs
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.layout import attention_calls
+from halo.models.attention.sdpa_flex_sliding import (
+    MATMUL_GLOBAL_BUDGET_BYTES,
+    SAVED_BYTES_PER_SCORE,
+    SDPA_FLEX_SLIDING,
+)
+from halo.models.attention.selection import (
+    FLASH_MAX_HEAD_DIM,
+    effective_attn_implementation,
+    fa4_varlen_refusal,
+    is_flash_attn_implementation,
+)
+from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import (
     SegmentMarkers,
     document_ids,
     flattened_document_positions,
+    packed_row_segment_kwargs,
     segment_marker_kwargs,
     segment_markers_for,
 )
+from halo.models.shared_prefix import build_shared_prefix_layout, shared_prefix_global_score_bytes
+from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 from halo.trainers.loop.evaluation import split_rows_head, split_rows_mean
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
@@ -130,7 +158,97 @@ def _side_statistics(
     }
 
 
-class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
+def _supports_varlen_smpo(model_config) -> bool:
+    attn_impl = effective_attn_implementation(model_config)
+    return is_flash_attn_implementation(attn_impl) or (
+        attn_impl == SDPA_FLEX_SLIDING and env_flag("HALO_FLEX_SLIDING_VARLEN", True)
+    )
+
+
+def _maskless_layer_masks(model) -> dict[str, None] | None:
+    """``None`` per layer type for ``sdpa_flex_sliding`` text backbones keyed by layer type (Gemma 4), so the backbone
+    never allocates a dense ``[N, N]`` mask that the varlen and shared-prefix paths ignore."""
+    if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
+        return None
+    layer_types = getattr(backbone_with_layers(base_transformers_model(model)), "unique_layer_types", None)
+    return dict.fromkeys(sorted(layer_types)) if layer_types else None
+
+
+def _wide_global_heads(model) -> int:
+    """Highest query-head count among global layers wider than FlashAttention, or 0 where none exists."""
+    return max(
+        (
+            call.heads
+            for call in attention_calls(base_transformers_model(model))
+            if call.head_dim > FLASH_MAX_HEAD_DIM and call.window is None
+        ),
+        default=0,
+    )
+
+
+def _packed_smpo_refusal(
+    model,
+    args: SMPOConfig,
+    parallelism_config: ParallelismConfig,
+    *,
+    is_vlm: bool,
+    has_logit_metrics: bool,
+) -> str | None:
+    """Why SMPO cannot score each micro-batch as a packed varlen row through the chunked head, or ``None``."""
+    if not env_flag("HALO_SMPO_PACKED", True):
+        return "HALO_SMPO_PACKED is off"
+    if not torch.cuda.is_available():
+        return "packed chunked SMPO requires CUDA"
+    if args.padding_free:
+        return "explicit padding_free is set"
+    if is_vlm:
+        return "VLM batches carry row-major vision tensors"
+    if parallelism_config.is_cp_mode:
+        return "context parallelism shards every row across ranks"
+    if parallelism_config.is_pp_mode:
+        return "pipeline stages forward the collated batch whole"
+    if has_logit_metrics:
+        return "compute_metrics or preprocess_logits_for_metrics expects full logits"
+    config = model.config
+    attn_impl = effective_attn_implementation(config)
+    if attention_reads_row_positions(config):
+        return "its attention reads a token's row index"
+    if not _supports_varlen_smpo(config):
+        return f"attn_implementation={attn_impl!r} does not support maskless varlen rows"
+    if attn_impl == "flash_attention_4" and (refused := fa4_varlen_refusal(config)) is not None:
+        return f"FlashAttention-4 varlen is not validated with {refused}"
+    if has_live_attention_sinks(model) and attn_impl != "flash_attention_4":
+        return f"live attention sinks reach no varlen kernel under {attn_impl!r}"
+    if attn_impl != SDPA_FLEX_SLIDING:
+        try:
+            reject_multi_document_rows(
+                config,
+                "HALO_SMPO_PACKED",
+                attn_impl=attn_impl,
+                allow_cross_document_linear_attention=False,
+                keeps_packed_rows=False,
+                varlen_rows=True,
+            )
+        except ValueError as exc:
+            return str(exc)
+    return None
+
+
+def _pair_real_lengths(batch: dict[str, torch.Tensor]) -> tuple[list[int], list[int], list[int]]:
+    """``(prompt_lens, chosen_lens, rejected_lens)`` with a single host read when the masks live on CUDA."""
+    stacked = torch.stack(
+        [
+            batch["prompt_attention_mask"].bool().sum(dim=1),
+            batch["chosen_attention_mask"].bool().sum(dim=1),
+            batch["rejected_attention_mask"].bool().sum(dim=1),
+        ],
+        dim=0,
+    )
+    p_lens, c_lens, r_lens = stacked.cpu().tolist()
+    return p_lens, c_lens, r_lens
+
+
+class SMPOTrainer(HiddenStateForwardMixin, StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     _tag_names = ["trl", "smpo", "smooth-margin-po"]
 
     SUPPORTS_CP = True
@@ -139,6 +257,10 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     LOSS_IS_OWN_MEAN = True
     # chosen ⧺ rejected ride one forward, so every MoE layer sees twice the collator's rows.
     FORWARD_ROWS_PER_EXAMPLE = 2
+    _token_scaled_checkpointing: TokenScaledCheckpointingCallback | None = None
+    _use_packed_chunked_smpo: bool = False
+    _use_shared_prefix_smpo: bool = False
+    _wide_global_head_count: int = 0
 
     def __init__(
         self,
@@ -214,8 +336,129 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             preprocess_logits_for_metrics=preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        self._configure_packed_smpo(
+            model,
+            args,
+            has_logit_metrics=compute_metrics is not None or preprocess_logits_for_metrics is not None,
+        )
+        token_scaled_checkpointing = env_flag("HALO_SMPO_SELECTIVE_GC", True)
+        reject_divergent_settings(
+            {
+                "packed_smpo": self._use_packed_chunked_smpo,
+                "shared_prefix_smpo": self._use_shared_prefix_smpo,
+                "token_scaled_checkpointing": token_scaled_checkpointing,
+            },
+            "SMPO packed scoring, shared-prefix forwarding and token-scaled checkpointing",
+            "Set HALO_SMPO_PACKED, HALO_SMPO_SHARED_PREFIX and HALO_SMPO_SELECTIVE_GC identically on every rank.",
+        )
         self.model.add_model_tags(self._tag_names)
+        # Capture before _configure_distributed_modes: _install_ep_gradient_checkpointing clears args.gradient_checkpointing.
+        gc_enabled = bool(self.args.gradient_checkpointing)
         self._configure_distributed_modes()
+        self._warm_packed_smpo()
+        if token_scaled_checkpointing:
+            self._configure_token_scaled_checkpointing(gradient_checkpointing_enabled=gc_enabled)
+
+    def _resolve_smpo_output_embedding(self, unwrapped_model) -> OutputEmbedding:
+        base = base_transformers_model(unwrapped_model)
+        embeddings = getattr(self, "_output_embeddings", None)
+        if embeddings is None:
+            embeddings = self._output_embeddings = weakref.WeakKeyDictionary()
+        if base not in embeddings:
+            embeddings[base] = resolve_output_embedding(base, self._head_transform(base))
+        return embeddings[base]
+
+    def _smpo_head_projector(self, unwrapped_model) -> HeadProjector:
+        return self._resolve_smpo_output_embedding(unwrapped_model).projector()
+
+    def _configure_packed_smpo(self, model, args: SMPOConfig, *, has_logit_metrics: bool) -> None:
+        refusal = _packed_smpo_refusal(
+            model,
+            args,
+            self.parallelism_config,
+            is_vlm=self.is_vlm,
+            has_logit_metrics=has_logit_metrics,
+        )
+        if refusal is None:
+            try:
+                hidden_state_backbone(model)
+                self._resolve_smpo_output_embedding(model)
+            except (TypeError, ValueError) as exc:
+                refusal = f"chunked head cannot reproduce the output embedding ({exc})"
+        self._use_packed_chunked_smpo = refusal is None
+        attn_impl = effective_attn_implementation(model.config)
+        self._use_shared_prefix_smpo = (
+            self._use_packed_chunked_smpo
+            and env_flag("HALO_SMPO_SHARED_PREFIX", True)
+            and attn_impl == SDPA_FLEX_SLIDING
+            and not self._segment_markers.seq_idx
+        )
+        self._wide_global_head_count = _wide_global_heads(model) if self._use_shared_prefix_smpo else 0
+        if is_global_main_process():
+            if self._use_shared_prefix_smpo:
+                logger.info(
+                    "SMPO scores each preference micro-batch with shared-prefix varlen packing and completion-only "
+                    "chunked head log-probs (HALO_SMPO_SHARED_PREFIX=0 keeps 2x-prompt packing; "
+                    "HALO_SMPO_PACKED=0 restores padded logits)."
+                )
+            elif self._use_packed_chunked_smpo:
+                logger.info(
+                    "SMPO scores each preference micro-batch with varlen packing and completion-only chunked head "
+                    "log-probs (HALO_SMPO_PACKED=0 restores padded logits)."
+                )
+            else:
+                logger.info(f"SMPO keeps padded micro-batches: {refusal}.")
+
+    def _warm_packed_smpo(self) -> None:
+        """COLLECTIVE. Warm the packed/shared-prefix varlen attention and the chunked head's compiled logit-mean tiles
+        before training begins."""
+        if not (self._use_packed_chunked_smpo and torch.cuda.is_available()):
+            return
+        device = self.accelerator.device
+        warm_batch = {
+            "prompt_input_ids": torch.zeros((2, 4), dtype=torch.long, device=device),
+            "prompt_attention_mask": torch.ones((2, 4), dtype=torch.long, device=device),
+            "chosen_input_ids": torch.zeros((2, 4), dtype=torch.long, device=device),
+            "chosen_attention_mask": torch.ones((2, 4), dtype=torch.long, device=device),
+            "rejected_input_ids": torch.zeros((2, 4), dtype=torch.long, device=device),
+            "rejected_attention_mask": torch.ones((2, 4), dtype=torch.long, device=device),
+        }
+        self._warm_scoring_forward(lambda model: self.concatenated_forward(model, warm_batch)["chosen_sft_loss"])
+
+    def _configure_token_scaled_checkpointing(self, *, gradient_checkpointing_enabled: bool) -> None:
+        if not gradient_checkpointing_enabled:
+            return
+        if any(
+            isinstance(callback, GradientCheckpointingPlanCallback) for callback in self.callback_handler.callbacks
+        ):
+            return
+        callback = build_token_scaled_checkpointing_callback(
+            self.args,
+            self.accelerator.unwrap_model(self.model),
+            self.parallelism_config,
+            type(self),
+            multimodal_rows=self.is_vlm,
+            gradient_checkpointing=gradient_checkpointing_enabled,
+        )
+        if callback is not None:
+            self.add_callback(callback)
+            self._token_scaled_checkpointing = callback
+
+    def _microbatch_tokens(self, inputs: dict[str, torch.Tensor]) -> int:
+        prompt_mask = inputs["prompt_attention_mask"]
+        chosen_mask = inputs["chosen_attention_mask"]
+        rejected_mask = inputs["rejected_attention_mask"]
+        if self._use_shared_prefix_smpo:
+            return int(prompt_mask.sum() + chosen_mask.sum() + rejected_mask.sum())
+        if self._use_packed_chunked_smpo or self.args.padding_free:
+            return int(2 * prompt_mask.sum() + chosen_mask.sum() + rejected_mask.sum())
+        max_comp = max(chosen_mask.size(1), rejected_mask.size(1))
+        return 2 * prompt_mask.size(0) * (prompt_mask.size(1) + max_comp)
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        if self._token_scaled_checkpointing is not None:
+            self._token_scaled_checkpointing.observe_microbatch(model, self._microbatch_tokens(inputs))
+        return super().training_step(model, inputs, num_items_in_batch)
 
     def compute_loss(
         self,
@@ -315,6 +558,9 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
     ) -> dict[str, torch.Tensor]:
         """One forward over the chosen ⧺ rejected concat. ``real_pairs`` supervises only the batch's first pairs, since
         the rest pad the split's final round; ``None`` supervises every pair."""
+        if self._use_packed_chunked_smpo:
+            return self._forward_packed_chunked(model, batch, real_pairs)
+
         concat_batch = concatenate_pairs(batch, self.pad_token_id, self.parallelism_config.cp_size)
         num_chosen = concat_batch["num_chosen"]
         device = model.device if hasattr(model, "device") else next(model.parameters()).device
@@ -519,6 +765,291 @@ class SMPOTrainer(StoredMetricsMixin, DistributedTrainerMixin, Trainer):
             chosen=(shift_logits_flat, chosen_valid, flat_nll * chosen_valid),
             rejected=(shift_logits_flat, rejected_valid, flat_nll * rejected_valid),
         )
+
+    def _packed_smpo_hidden_and_logps(
+        self,
+        unwrapped_model,
+        input_ids: torch.Tensor,
+        attention_mask,
+        position_ids: torch.Tensor,
+        hidden_index: torch.Tensor,
+        targets: torch.Tensor,
+        extra_kwargs: dict,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        head = self._smpo_head_projector(unwrapped_model)
+        bump_forward_generation()
+        backbone = hidden_state_backbone(unwrapped_model)
+        hidden = backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+            **extra_kwargs,
+        ).last_hidden_state
+        if targets.numel() == 0:
+            # Keep an autograd-connected zero tied to hidden so FSDP/EP backward collectives still fire.
+            zero = hidden.sum() * 0.0
+            return zero.expand(0), torch.zeros(0, device=hidden.device, dtype=torch.float32)
+        selected = hidden[0, hidden_index]
+        logps, _, logit_mean = head.logprobs_with_logit_mean(head.head_inputs(selected), targets, 1.0)
+        return logps, logit_mean
+
+    def _finalize_chunked_side_statistics(
+        self,
+        flat_logps: torch.Tensor,
+        flat_logit_mean: torch.Tensor,
+        seq_idx: torch.Tensor,
+        num_chosen: int,
+    ) -> dict[str, torch.Tensor]:
+        flat_nll = -flat_logps
+        flat_mask = torch.ones_like(seq_idx, dtype=torch.bool)
+        is_chosen = seq_idx < num_chosen
+        clipped_logps = self.objective.clip_log_probs(flat_logps, flat_mask, is_chosen)
+
+        num_seqs = 2 * num_chosen
+        logp_sums = clipped_logps.new_zeros(num_seqs).scatter_add_(0, seq_idx, clipped_logps)
+        token_counts = clipped_logps.new_zeros(num_seqs).scatter_add_(0, seq_idx, flat_mask.to(clipped_logps.dtype))
+        seq_logps = cp_global_mean(logp_sums, token_counts, None)
+
+        chosen_valid, rejected_valid = is_chosen, ~is_chosen
+        chosen_count = chosen_valid.sum(dtype=torch.float32)
+        rejected_count = rejected_valid.sum(dtype=torch.float32)
+        return {
+            "chosen_logps": seq_logps[:num_chosen],
+            "rejected_logps": seq_logps[num_chosen:],
+            "mean_chosen_logits": (flat_logit_mean * chosen_valid).sum() / chosen_count.clamp(min=1),
+            "mean_rejected_logits": (flat_logit_mean * rejected_valid).sum() / rejected_count.clamp(min=1),
+            "chosen_sft_loss": cp_global_mean((flat_nll * chosen_valid).sum(), chosen_valid.sum(), None),
+            "rejected_sft_loss": cp_global_mean((flat_nll * rejected_valid).sum(), rejected_valid.sum(), None),
+        }
+
+    def _can_use_shared_prefix(
+        self, pair_lengths: list[tuple[int, int, int]], num_chosen: int, real_pairs: int | None
+    ) -> bool:
+        if not self._use_shared_prefix_smpo:
+            return False
+        if real_pairs is not None and real_pairs < num_chosen:
+            return False
+        if not pair_lengths or any(p <= 0 or c <= 0 or r <= 0 for p, c, r in pair_lengths):
+            return False
+        if self._wide_global_head_count > 0:
+            score_bytes = shared_prefix_global_score_bytes(
+                pair_lengths, self._wide_global_head_count, SAVED_BYTES_PER_SCORE
+            )
+            if score_bytes > MATMUL_GLOBAL_BUDGET_BYTES:
+                return False
+        return True
+
+    def _forward_packed_chunked(
+        self,
+        model: nn.Module,
+        batch: dict[str, torch.Tensor],
+        real_pairs: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Pack the preference batch as one ``[1, N]`` sequence — sharing each pair's prompt prefix when supported —
+        and score only completion tokens through the chunked head, never materializing ``[N, V]`` logits."""
+        device = model.device if hasattr(model, "device") else next(model.parameters()).device
+        prompt_ids = batch["prompt_input_ids"].to(device, non_blocking=True)
+        prompt_mask = batch["prompt_attention_mask"].to(device, non_blocking=True).bool()
+        chosen_ids = batch["chosen_input_ids"].to(device, non_blocking=True)
+        chosen_mask = batch["chosen_attention_mask"].to(device, non_blocking=True).bool()
+        rejected_ids = batch["rejected_input_ids"].to(device, non_blocking=True)
+        rejected_mask = batch["rejected_attention_mask"].to(device, non_blocking=True).bool()
+        num_chosen = prompt_ids.size(0)
+
+        p_lens, c_lens, r_lens = _pair_real_lengths(batch)
+        pair_lengths = list(zip(p_lens, c_lens, r_lens, strict=True))
+        unwrapped = self.accelerator.unwrap_model(model)
+
+        if self._can_use_shared_prefix(pair_lengths, num_chosen, real_pairs):
+            return self._forward_shared_prefix_chunked(
+                model,
+                unwrapped,
+                prompt_ids,
+                prompt_mask,
+                chosen_ids,
+                chosen_mask,
+                rejected_ids,
+                rejected_mask,
+                pair_lengths,
+                device,
+            )
+        return self._forward_two_copy_packed_chunked(
+            model,
+            unwrapped,
+            prompt_ids,
+            prompt_mask,
+            chosen_ids,
+            chosen_mask,
+            rejected_ids,
+            rejected_mask,
+            pair_lengths,
+            real_pairs,
+            device,
+        )
+
+    def _forward_shared_prefix_chunked(
+        self,
+        model: nn.Module,
+        unwrapped: nn.Module,
+        prompt_ids: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        chosen_ids: torch.Tensor,
+        chosen_mask: torch.Tensor,
+        rejected_ids: torch.Tensor,
+        rejected_mask: torch.Tensor,
+        pair_lengths: list[tuple[int, int, int]],
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        num_chosen = len(pair_lengths)
+        id_parts: list[torch.Tensor] = []
+        pos_parts: list[torch.Tensor] = []
+        hidden_idx_parts: list[torch.Tensor] = []
+        target_parts: list[torch.Tensor] = []
+        seq_idx_parts: list[torch.Tensor] = []
+
+        offset = 0
+        for i, (p, c, r) in enumerate(pair_lengths):
+            p_tok = prompt_ids[i][prompt_mask[i]]
+            c_tok = chosen_ids[i][chosen_mask[i]]
+            r_tok = rejected_ids[i][rejected_mask[i]]
+            id_parts.extend((p_tok, c_tok, r_tok))
+
+            pos_parts.append(torch.arange(p + c, dtype=torch.long))
+            pos_parts.append(torch.arange(p, p + r, dtype=torch.long))
+
+            # Chosen completion tokens: prompt's last token predicts c_tok[0], then c_tok[0..c-2] predict c_tok[1..c-1].
+            c_hidden = torch.arange(offset + p - 1, offset + p + c - 1, dtype=torch.long)
+            hidden_idx_parts.append(c_hidden)
+            target_parts.append(c_tok)
+            seq_idx_parts.append(torch.full((c,), i, dtype=torch.long))
+
+            # Rejected completion tokens: the same prompt's last token predicts r_tok[0], then r_tok[0..r-2] predict r_tok[1..r-1].
+            r_hidden = (
+                torch.tensor([offset + p - 1], dtype=torch.long)
+                if r == 1
+                else torch.cat(
+                    [
+                        torch.tensor([offset + p - 1], dtype=torch.long),
+                        torch.arange(offset + p + c, offset + p + c + r - 1, dtype=torch.long),
+                    ]
+                )
+            )
+            hidden_idx_parts.append(r_hidden)
+            target_parts.append(r_tok)
+            seq_idx_parts.append(torch.full((r,), num_chosen + i, dtype=torch.long))
+            offset += p + c + r
+
+        flat_ids = torch.cat(id_parts).unsqueeze(0)
+        position_ids = torch.cat(pos_parts).unsqueeze(0).to(device=device, non_blocking=True)
+        hidden_index = torch.cat(hidden_idx_parts).to(device=device, non_blocking=True)
+        targets = torch.cat(target_parts)
+        seq_idx = torch.cat(seq_idx_parts).to(device=device, non_blocking=True)
+
+        layout = build_shared_prefix_layout(pair_lengths, device)
+        extra_kwargs = {"shared_prefix_layout": layout}
+        attn_mask = _maskless_layer_masks(unwrapped)
+        flat_logps, flat_logit_mean = self._redirect_hidden_state_forward(
+            model,
+            unwrapped,
+            self._packed_smpo_hidden_and_logps,
+            flat_ids,
+            attn_mask,
+            position_ids,
+            hidden_index,
+            targets,
+            extra_kwargs,
+        )
+        return self._finalize_chunked_side_statistics(flat_logps, flat_logit_mean, seq_idx, num_chosen)
+
+    def _forward_two_copy_packed_chunked(
+        self,
+        model: nn.Module,
+        unwrapped: nn.Module,
+        prompt_ids: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        chosen_ids: torch.Tensor,
+        chosen_mask: torch.Tensor,
+        rejected_ids: torch.Tensor,
+        rejected_mask: torch.Tensor,
+        pair_lengths: list[tuple[int, int, int]],
+        real_pairs: int | None,
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        num_chosen = len(pair_lengths)
+        kept = num_chosen if real_pairs is None else min(real_pairs, num_chosen)
+        id_parts: list[torch.Tensor] = []
+        pos_parts: list[torch.Tensor] = []
+        doc_lengths: list[int] = []
+        hidden_idx_parts: list[torch.Tensor] = []
+        target_parts: list[torch.Tensor] = []
+        seq_idx_parts: list[torch.Tensor] = []
+
+        offset = 0
+        for side in (0, 1):
+            for i, (p, c, r) in enumerate(pair_lengths):
+                p_tok = prompt_ids[i][prompt_mask[i]]
+                comp_tok = chosen_ids[i][chosen_mask[i]] if side == 0 else rejected_ids[i][rejected_mask[i]]
+                comp_len = c if side == 0 else r
+                seq_len = p + comp_len
+                if seq_len == 0:
+                    continue
+                id_parts.extend((p_tok, comp_tok))
+                pos_parts.append(torch.arange(seq_len, dtype=torch.long))
+                doc_lengths.append(seq_len)
+                if i < kept and comp_len > 0:
+                    # A document's first token is never predicted from inside its document.
+                    scored = comp_len if p > 0 else comp_len - 1
+                    if scored > 0:
+                        start_comp = 0 if p > 0 else 1
+                        hidden_idx_parts.append(
+                            torch.arange(offset + seq_len - 1 - scored, offset + seq_len - 1, dtype=torch.long)
+                        )
+                        target_parts.append(comp_tok[start_comp:])
+                        seq_idx_parts.append(torch.full((scored,), side * num_chosen + i, dtype=torch.long))
+                offset += seq_len
+
+        flat_ids = torch.cat(id_parts).unsqueeze(0)
+        position_ids = torch.cat(pos_parts).unsqueeze(0)
+        extra_kwargs = packed_row_segment_kwargs(position_ids, self._segment_markers)
+        cu_seq_lens = (
+            torch.tensor([0, *doc_lengths], dtype=torch.int32)
+            .cumsum(0, dtype=torch.int32)
+            .to(device=device, non_blocking=True)
+        )
+        max_len = max(doc_lengths)
+        extra_kwargs = {
+            **{
+                k: v.to(device=device, non_blocking=True) if torch.is_tensor(v) else v for k, v in extra_kwargs.items()
+            },
+            "cu_seq_lens_q": cu_seq_lens,
+            "cu_seq_lens_k": cu_seq_lens,
+            "max_length_q": max_len,
+            "max_length_k": max_len,
+        }
+        position_ids = position_ids.to(device=device, non_blocking=True)
+        if hidden_idx_parts:
+            hidden_index = torch.cat(hidden_idx_parts).to(device=device, non_blocking=True)
+            targets = torch.cat(target_parts)
+            seq_idx = torch.cat(seq_idx_parts).to(device=device, non_blocking=True)
+        else:
+            hidden_index = torch.zeros(0, dtype=torch.long, device=device)
+            targets = torch.zeros(0, dtype=torch.long, device=device)
+            seq_idx = torch.zeros(0, dtype=torch.long, device=device)
+
+        attn_mask = _maskless_layer_masks(unwrapped)
+        flat_logps, flat_logit_mean = self._redirect_hidden_state_forward(
+            model,
+            unwrapped,
+            self._packed_smpo_hidden_and_logps,
+            flat_ids,
+            attn_mask,
+            position_ids,
+            hidden_index,
+            targets,
+            extra_kwargs,
+        )
+        return self._finalize_chunked_side_statistics(flat_logps, flat_logit_mean, seq_idx, num_chosen)
 
     def _get_current_margin(self) -> float:
         """Written by the scheduler callback each step. No default: ``__init__`` seeds ``target_margin`` on the model

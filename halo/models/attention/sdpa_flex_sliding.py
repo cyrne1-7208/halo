@@ -26,6 +26,7 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+from halo.models.shared_prefix import SharedPrefixLayout, shared_prefix_global_score_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,8 @@ SDPA_FLEX_SLIDING = "sdpa_flex_sliding"
 _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
-_SAVED_BYTES_PER_SCORE = 6
+SAVED_BYTES_PER_SCORE = 6
+_SAVED_BYTES_PER_SCORE = SAVED_BYTES_PER_SCORE
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
@@ -494,6 +496,128 @@ def _flash_varlen_attention(
     return (out[0] if isinstance(out, tuple) else out).unsqueeze(0)
 
 
+def _shared_prefix_layout(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    dropout: float,
+    is_causal: bool | None,
+    kwargs: dict,
+) -> SharedPrefixLayout | None:
+    """Validate and return an explicit ``shared_prefix_layout``, raising on an incompatible call so a shared-prefix
+    batch never falls through to unmasked attention (which would let rejected tokens attend to chosen tokens)."""
+    layout = kwargs.get("shared_prefix_layout")
+    if layout is None:
+        return None
+    if not isinstance(layout, SharedPrefixLayout):
+        raise TypeError(f"{SDPA_FLEX_SLIDING} expected SharedPrefixLayout, got {type(layout).__name__}")
+    if not (
+        attention_mask is None
+        and query.is_cuda
+        and env_flag("HALO_FLEX_SLIDING_VARLEN", default=True)
+        and getattr(module, "is_causal", False)
+        and is_causal is not False
+        and dropout == 0.0
+        and kwargs.get("dropout", 0.0) == 0.0
+        and query.shape[0] == key.shape[0] == value.shape[0] == 1
+        and query.shape[-2] == key.shape[-2] == value.shape[-2] == layout.total_tokens
+        and query.shape[-1] == key.shape[-1] == value.shape[-1]
+        and key.shape[1] == value.shape[1]
+        and not kwargs.get("output_attentions", False)
+        and kwargs.get("s_aux") is None
+        and kwargs.get("softcap") in (None, 0.0)
+        and kwargs.get("position_bias") is None
+    ):
+        raise RuntimeError(
+            f"{SDPA_FLEX_SLIDING} received shared_prefix_layout on an incompatible call "
+            f"(cuda={query.is_cuda}, mask={attention_mask is not None}, q={tuple(query.shape)}, "
+            f"k={tuple(key.shape)}, v={tuple(value.shape)}, total_tokens={layout.total_tokens}); "
+            "refusing to fall through to unmasked SDPA."
+        )
+    return layout
+
+
+def _shared_prefix_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    layout: SharedPrefixLayout,
+    scale: float,
+    sliding_window: int | None,
+) -> torch.Tensor | None:
+    """Two flash varlen calls over ``[prompt, chosen]`` and ``rejected -> [prompt, rejected]``, reassembled
+    functionally into ``[1, N, H, D]``."""
+    out_pc = _flash_varlen_attention(
+        query.index_select(-2, layout.pc_index),
+        key.index_select(-2, layout.pc_index),
+        value.index_select(-2, layout.pc_index),
+        (layout.cu_pc, layout.cu_pc, layout.max_pc, layout.max_pc),
+        scale,
+        sliding_window,
+    )
+    if out_pc is None:
+        return None
+    out_r = _flash_varlen_attention(
+        query.index_select(-2, layout.r_index),
+        key.index_select(-2, layout.pr_index),
+        value.index_select(-2, layout.pr_index),
+        (layout.cu_rq, layout.cu_rk, layout.max_rq, layout.max_rk),
+        scale,
+        sliding_window,
+    )
+    if out_r is None:
+        return None
+    parts = [
+        part
+        for pair in zip(out_pc.split(layout.pc_splits, dim=1), out_r.split(layout.r_splits, dim=1), strict=True)
+        for part in pair
+    ]
+    return torch.cat(parts, dim=1)
+
+
+def _shared_prefix_matmul_global_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    layout: SharedPrefixLayout,
+    scaling: float,
+) -> torch.Tensor:
+    """Per-pair matmul attention for wide global heads packed as ``[prompt_i, chosen_i, rejected_i]``. Returns
+    ``[1, N, H, D]``."""
+    parts: list[torch.Tensor] = []
+    offset = 0
+    for p, c, r in layout.pair_lengths:
+        pc_end = offset + p + c
+        end = pc_end + r
+        parts.append(
+            _matmul_global_attention(
+                query[:, :, offset:pc_end],
+                key[:, :, offset:pc_end],
+                value[:, :, offset:pc_end],
+                None,
+                scaling,
+                is_causal=True,
+            )
+        )
+        k_pr = torch.cat([key[:, :, offset : offset + p], key[:, :, pc_end:end]], dim=-2)
+        v_pr = torch.cat([value[:, :, offset : offset + p], value[:, :, pc_end:end]], dim=-2)
+        mask_r = torch.ones((1, 1, r, p + r), dtype=torch.bool, device=query.device).tril(diagonal=p)
+        parts.append(
+            _matmul_global_attention(
+                query[:, :, pc_end:end],
+                k_pr,
+                v_pr,
+                mask_r,
+                scaling,
+                is_causal=False,
+            )
+        )
+        offset = end
+    return torch.cat(parts, dim=1)
+
+
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
     return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
 
@@ -587,6 +711,30 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    shared_prefix = _shared_prefix_layout(module, query, key, value, attention_mask, dropout, is_causal, kwargs)
+    if shared_prefix is not None:
+        if query.shape[-1] <= FLASH_MAX_HEAD_DIM:
+            out = _shared_prefix_flash_attention(query, key, value, shared_prefix, scale, sliding_window)
+            if out is not None:
+                return out, None
+            raise RuntimeError(
+                f"{SDPA_FLEX_SLIDING} received shared_prefix_layout (head_dim={query.shape[-1]}, dtype={query.dtype}, "
+                f"sliding_window={sliding_window}) without a usable flash varlen kernel."
+            )
+        if sliding_window is None:
+            score_bytes = shared_prefix_global_score_bytes(
+                shared_prefix.pair_lengths, query.shape[1], _SAVED_BYTES_PER_SCORE
+            )
+            if score_bytes <= MATMUL_GLOBAL_BUDGET_BYTES:
+                return _shared_prefix_matmul_global_attention(query, key, value, shared_prefix, scale), None
+            raise RuntimeError(
+                f"{SDPA_FLEX_SLIDING} received wide-head shared_prefix_layout requiring {score_bytes} score bytes "
+                f"past MATMUL_GLOBAL_BUDGET_BYTES={MATMUL_GLOBAL_BUDGET_BYTES}."
+            )
+        raise RuntimeError(
+            f"{SDPA_FLEX_SLIDING} received shared_prefix_layout with head_dim={query.shape[-1]} > "
+            f"{FLASH_MAX_HEAD_DIM} and sliding_window={sliding_window}; no maskless wide-sliding kernel exists."
+        )
     varlen = _packed_varlen_kwargs(module, query, key, value, attention_mask, dropout, is_causal, kwargs)
     if varlen is not None:
         if query.shape[-1] <= FLASH_MAX_HEAD_DIM:

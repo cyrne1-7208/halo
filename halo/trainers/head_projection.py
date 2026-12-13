@@ -14,7 +14,11 @@ from peft.utils.other import ModulesToSaveWrapper
 from torch import nn
 
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
-from halo.kernels.head_logprobs import LowRankDelta, chunked_head_logprobs
+from halo.kernels.head_logprobs import (
+    LowRankDelta,
+    chunked_head_logprobs,
+    chunked_head_logprobs_with_logit_mean,
+)
 from halo.models.head_transform import HeadTransform
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.dtensor import materialize_dtensor
@@ -71,6 +75,19 @@ class HeadProjector:
             logits = logits + delta * adapter.scaling
         return self.transform.scale_logits(logits.to(result_dtype))
 
+    def _head_call_args(self, inputs: Sequence[torch.Tensor]):
+        scaled, *dropped = inputs
+        bias = self.bias
+        for adapter in self.adapters:
+            if adapter.lora_b_bias is not None:
+                scaled_bias = adapter.lora_b_bias * adapter.scaling
+                bias = scaled_bias if bias is None else bias + scaled_bias
+        low_rank = [
+            LowRankDelta(x, adapter.lora_a, adapter.lora_b, adapter.scaling)
+            for adapter, x in zip(self.adapters, dropped, strict=True)
+        ]
+        return scaled, bias, low_rank
+
     def logprobs(
         self,
         inputs: Sequence[torch.Tensor],
@@ -81,12 +98,7 @@ class HeadProjector:
         """``(logps, entropy)`` of ``targets`` (``chunked_head_logprobs``) at rows taken from :meth:`head_inputs`. Each
         adapter's delta goes through the sweep as its low-rank pair and its ``lora_B`` bias joins the base bias, so no
         ``[V, H]`` sum and no ``[rows, V]`` logits are built."""
-        scaled, *dropped = inputs
-        bias = self.bias
-        for adapter in self.adapters:
-            if adapter.lora_b_bias is not None:
-                scaled_bias = adapter.lora_b_bias * adapter.scaling
-                bias = scaled_bias if bias is None else bias + scaled_bias
+        scaled, bias, low_rank = self._head_call_args(inputs)
         return chunked_head_logprobs(
             scaled,
             self.weight,
@@ -96,10 +108,28 @@ class HeadProjector:
             logit_scale=self.transform.logit_scale,
             softcap=self.transform.softcap,
             compute_entropy=compute_entropy,
-            low_rank=[
-                LowRankDelta(x, adapter.lora_a, adapter.lora_b, adapter.scaling)
-                for adapter, x in zip(self.adapters, dropped, strict=True)
-            ],
+            low_rank=low_rank,
+        )
+
+    def logprobs_with_logit_mean(
+        self,
+        inputs: Sequence[torch.Tensor],
+        targets: torch.Tensor,
+        temperature: float,
+        compute_entropy: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """As :meth:`logprobs`, plus each row's detached fp32 mean pre-temperature logit across the vocab."""
+        scaled, bias, low_rank = self._head_call_args(inputs)
+        return chunked_head_logprobs_with_logit_mean(
+            scaled,
+            self.weight,
+            targets,
+            bias,
+            temperature,
+            logit_scale=self.transform.logit_scale,
+            softcap=self.transform.softcap,
+            compute_entropy=compute_entropy,
+            low_rank=low_rank,
         )
 
 
