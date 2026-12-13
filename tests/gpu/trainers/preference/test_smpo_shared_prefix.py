@@ -6,61 +6,46 @@ without gradient checkpointing."""
 import copy
 
 import torch
-from transformers import Gemma4TextConfig, Gemma4TextForCausalLM
 
 from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING, register_flex_sliding_attention
-from halo.trainers.preference.smpo import SMPOTrainer
+from halo.models.attention.selection import effective_attn_implementation
+from halo.trainers.preference.smpo import SMPOTrainer, _wide_global_heads
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 from tests.common.smpo_trainer import smpo_trainer
+from tests.common.tiny_models import TINY_GEMMA4_FLEX_FAMILY, tiny_family_model
 
 DEV = "cuda"
 
 
-def _tiny_gemma4_text() -> Gemma4TextForCausalLM:
+def _tiny_gemma4():
     register_flex_sliding_attention()
     torch.manual_seed(0)
-    config = Gemma4TextConfig(
-        vocab_size=256,
-        hidden_size=256,
-        intermediate_size=512,
-        moe_intermediate_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        num_global_key_value_heads=2,
-        head_dim=256,
-        global_head_dim=512,
-        sliding_window=16,
-        layer_types=["sliding_attention", "full_attention"],
-        enable_moe_block=True,
-        num_experts=4,
-        top_k_experts=2,
-        final_logit_softcapping=30.0,
-        attention_k_eq_v=True,
-        pad_token_id=0,
-    )
-    config._attn_implementation = SDPA_FLEX_SLIDING
-    return Gemma4TextForCausalLM(config).to(DEV, torch.bfloat16).train()
+    model = tiny_family_model(TINY_GEMMA4_FLEX_FAMILY, overrides={"final_logit_softcapping": 30.0})
+    model.config._attn_implementation = SDPA_FLEX_SLIDING
+    if hasattr(model.config, "text_config"):
+        model.config.text_config._attn_implementation = SDPA_FLEX_SLIDING
+    assert effective_attn_implementation(model.config) == SDPA_FLEX_SLIDING
+    return model.to(DEV, torch.bfloat16).train()
 
 
-def _make_batch() -> dict[str, torch.Tensor]:
-    # Left-padded prompts, right-padded chosen & rejected with varied lengths (including a length-1 completion).
+def _make_batch(vocab_size: int) -> dict[str, torch.Tensor]:
     g = torch.Generator().manual_seed(42)
+    hi = min(vocab_size - 1, 250)
     prompts = [
-        torch.randint(2, 250, (12,), generator=g),
-        torch.randint(2, 250, (7,), generator=g),
-        torch.randint(2, 250, (19,), generator=g),
+        torch.randint(2, hi, (12,), generator=g),
+        torch.randint(2, hi, (7,), generator=g),
+        torch.randint(2, hi, (19,), generator=g),
     ]
     chosens = [
-        torch.randint(2, 250, (9,), generator=g),
-        torch.randint(2, 250, (1,), generator=g),
-        torch.randint(2, 250, (15,), generator=g),
+        torch.randint(2, hi, (9,), generator=g),
+        torch.randint(2, hi, (1,), generator=g),
+        torch.randint(2, hi, (15,), generator=g),
     ]
     rejecteds = [
-        torch.randint(2, 250, (11,), generator=g),
-        torch.randint(2, 250, (6,), generator=g),
-        torch.randint(2, 250, (13,), generator=g),
+        torch.randint(2, hi, (11,), generator=g),
+        torch.randint(2, hi, (6,), generator=g),
+        torch.randint(2, hi, (13,), generator=g),
     ]
 
     def pad_left(seqs):
@@ -95,7 +80,7 @@ def _make_batch() -> dict[str, torch.Tensor]:
 
 
 def _run_mode(
-    base_model: Gemma4TextForCausalLM,
+    base_model,
     batch: dict[str, torch.Tensor],
     *,
     packed: bool,
@@ -108,7 +93,7 @@ def _run_mode(
     trainer: SMPOTrainer = smpo_trainer(pad_token_id=0, padding_free=False)
     trainer._use_packed_chunked_smpo = packed
     trainer._use_shared_prefix_smpo = shared_prefix
-    trainer._wide_global_head_count = 4 if shared_prefix else 0
+    trainer._wide_global_head_count = _wide_global_heads(model) if shared_prefix else 0
     trainer._segment_markers = type(trainer._segment_markers)(seq_idx=False, cu_seq_lens=True)
     trainer.accelerator = type("_Acc", (), {"unwrap_model": staticmethod(lambda m: m), "device": torch.device(DEV)})()
 
@@ -124,8 +109,9 @@ def _run_mode(
 
 
 def check_parity(checkpointing: bool) -> None:
-    base = _tiny_gemma4_text()
-    batch = _make_batch()
+    base = _tiny_gemma4()
+    text_cfg = getattr(base.config, "text_config", base.config)
+    batch = _make_batch(text_cfg.vocab_size)
     ref_out, ref_loss, ref_grads = _run_mode(
         base, batch, packed=False, shared_prefix=False, checkpointing=checkpointing
     )
