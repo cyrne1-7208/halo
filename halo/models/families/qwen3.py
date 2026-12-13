@@ -185,15 +185,20 @@ def warm_qwen3_kernels(model: torch.nn.Module, *, dtype: torch.dtype) -> None:
     tensor = functools.partial(torch.randn, device=torch.device("cuda", torch.cuda.current_device()), dtype=dtype)
     forms = [(False, False, False)] + [(True, q_grad, k_grad) for q_grad in (False, True) for k_grad in (False, True)]
     for grad, q_grad, k_grad in forms:
-        # Distinct cos and sin: Dynamo guards on aliased inputs.
-        rope = (tensor(_WARM_TOKENS, head_dim), tensor(_WARM_TOKENS, head_dim))
-        weights = (tensor(head_dim, requires_grad=norm_grad), tensor(head_dim, requires_grad=norm_grad))
+        # Distinct cos and sin slices, nn.Parameter weights, and non-leaf q/k mirror _attention_forward's Dynamo guards.
+        rope = (tensor(1, _WARM_TOKENS, head_dim)[0], tensor(1, _WARM_TOKENS, head_dim)[0])
+        weights = (
+            torch.nn.Parameter(tensor(head_dim), requires_grad=norm_grad),
+            torch.nn.Parameter(tensor(head_dim), requires_grad=norm_grad),
+        )
         q = tensor(_WARM_TOKENS, config.num_attention_heads, head_dim, requires_grad=q_grad)
         k = tensor(_WARM_TOKENS, config.num_key_value_heads, head_dim, requires_grad=k_grad)
         with torch.set_grad_enabled(grad):
-            q, k = _COMPILED_QK_NORM_ROPE(q, k, *weights, *eps, *rope)
-        if q.requires_grad or k.requires_grad:
-            (q.sum() + k.sum()).backward()
+            q_in = q.clone() if (grad and q_grad) else q
+            k_in = k.clone() if (grad and k_grad) else k
+            q_out, k_out = _COMPILED_QK_NORM_ROPE(q_in, k_in, *weights, *eps, *rope)
+        if q_out.requires_grad or k_out.requires_grad:
+            (q_out.sum() + k_out.sum()).backward()
 
 
 def apply_qwen3_patches() -> None:
