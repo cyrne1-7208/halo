@@ -10,6 +10,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.callbacks.gradient_checkpointing_plan import _fsdp_zero2_unsharded_bytes
 from halo.distributed import fsdp as fsdp_mod
 from halo.models.families import muse_glimmer as mg_patches
 from halo.models.introspection.module_tree import backbone_with_layers
@@ -165,6 +166,12 @@ def _fsdp2_isolated_vision_worker(rank: int, use_gc: bool) -> None:
     groups = fsdp_mod.fsdp2_param_groups(model)
     fsdp_mod.complete_fsdp2_post_backward(groups)
     fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+    # Active ZeRO-2 unsharded bytes must cover text+head params and exclude isolated unused media modules.
+    zero2_bytes = _fsdp_zero2_unsharded_bytes(model)
+    expected_text_bytes = sum(
+        p.numel() * p.dtype.itemsize for p in model.parameters() if p.grad is not None
+    )
+    assert zero2_bytes == expected_text_bytes and zero2_bytes > 0
     for attr in ("vision_tower", "vision_adapter", "vision_projection"):
         sub = getattr(model.model, attr)
         assert not sub._get_fsdp_state()._fsdp_param_group.is_unsharded

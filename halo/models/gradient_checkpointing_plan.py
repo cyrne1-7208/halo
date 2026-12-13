@@ -17,10 +17,8 @@ from halo.models.introspection.unwrapping import base_transformers_model
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
-# step, so an EP group plans with more headroom than its measured step showed. Under ``expandable_segments:True``
-# PyTorch reuses virtual segments without fixed-slab OOM fragmentation, allowing a tighter dense ceiling.
+# step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
-DENSE_EXPANDABLE_BUDGET_FRACTION = 0.90
 EP_BUDGET_FRACTION = 0.75
 # Headroom on a token-scaled prediction: the measured step's activations are priced this much above their token share.
 TOKEN_SCALED_SAFETY = 1.2
@@ -164,9 +162,9 @@ def candidate_policies(num_layers: int) -> list[int]:
 
 
 def token_scaled_candidate_policies(num_layers: int) -> list[int]:
-    """Policy ladder for :class:`~halo.callbacks.gradient_checkpointing_plan.TokenScaledCheckpointingCallback`.
-    Deep models (>=24 layers) include intermediate ratios between 50% (``2``) and 100% (``1``) checkpointing so the
-    first relaxed step can uncheck a subset of layers and calibrate the true retained activation share."""
+    """Fine-grained policy ladder for token-scaled checkpointing. Deep decoders (>=24 layers, where ``every_n_layers=2``
+    unchecks 12+ layers in one jump) add intermediate ratios between 50% (``2``) and 100% (``1``) so a constrained run
+    can relax a smaller subset of layers first and calibrate retained activations."""
     base = candidate_policies(num_layers)
     if num_layers < 24:
         return base
@@ -181,20 +179,19 @@ def token_scaled_candidate_policies(num_layers: int) -> list[int]:
 
 
 def _expandable_segments_enabled() -> bool:
-    return "expandable_segments:true" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").lower()
+    conf = f"{os.environ.get('PYTORCH_ALLOC_CONF', '')},{os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')}".lower()
+    return "expandable_segments:true" in conf
 
 
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
-    since the device holds what the allocator reserves, fragmentation included."""
-    if ep_group_size > 1:
-        device_share = int(total_device_bytes * EP_BUDGET_FRACTION) - step.non_torch_bytes
-        return device_share * step.peak // max(step.reserved_peak, step.peak)
-    if _expandable_segments_enabled():
-        device_share = int(total_device_bytes * DENSE_EXPANDABLE_BUDGET_FRACTION) - step.non_torch_bytes
-        frag_margin = min(max(step.reserved_peak - step.peak, 0) // 2, device_share // 20)
+    since the device holds what the allocator reserves, fragmentation included. Under ``expandable_segments:True``,
+    deduct half the observed allocator slack additively instead of scaling the entire budget multiplicatively."""
+    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
+    if ep_group_size <= 1 and _expandable_segments_enabled():
+        frag_margin = min(max(step.reserved_peak - step.peak, 0) // 2, device_share // 10)
         return max(device_share - frag_margin, 0)
-    device_share = int(total_device_bytes * DENSE_BUDGET_FRACTION) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 

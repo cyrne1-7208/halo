@@ -459,8 +459,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         if cached is None or cached[0] != attn_impl:
             template = packed_attention_mask(unwrapped_model, rows)
             cache[unwrapped_model] = (attn_impl, template)
-            return template
-        template = cached[1]
+        else:
+            template = cached[1]
         return None if template is None else dict(template)
 
     def _packed_hidden_state(self, unwrapped_model, rows):

@@ -275,16 +275,16 @@ def check_head_logprobs_direct_bf16_weight_grad_and_bench() -> None:
     targets = torch.randint(0, vocab, (n_rows,), device=DEV)
     grad_out = torch.randn(n_rows, device=DEV, dtype=torch.float32)
 
-    # Reference: force multi-tile fp32 grad_weight path (SEQ_TILE=1400, VOCAB_TILE=16384).
-    old_seq, old_vocab = head_lp.SEQ_TILE, head_lp.VOCAB_TILE
+    # Reference: force multi-tile fp32 grad_weight path (SEQ_TILE=1400, VOCAB_TILE=16384 without wide override).
+    old_seq, old_vocab, old_wide = head_lp.SEQ_TILE, head_lp.VOCAB_TILE, head_lp._WIDE_TILE_MIN_BYTES
     try:
-        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = 1400, 16384
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE, head_lp._WIDE_TILE_MIN_BYTES = 1400, 16384, 1 << 60
         lp_ref, _ = head_lp.chunked_head_logprobs(
             hidden, weight, targets, None, 1.0, logit_scale=0.196116, softcap=20.0
         )
         dh_ref, dw_ref = torch.autograd.grad(lp_ref, (hidden, weight), grad_out)
     finally:
-        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = old_seq, old_vocab
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE, head_lp._WIDE_TILE_MIN_BYTES = old_seq, old_vocab, old_wide
 
     # Candidate: wide tiles (8192 x 32768) + direct bf16 grad_weight.
     torch.cuda.reset_peak_memory_stats()
@@ -298,8 +298,8 @@ def check_head_logprobs_direct_bf16_weight_grad_and_bench() -> None:
     dw_cos = torch.nn.functional.cosine_similarity(dw_opt.float().flatten(), dw_ref.float().flatten(), dim=0).item()
     assert dh_cos > 0.9999 and dw_cos > 0.9999, f"head_logprobs grad mismatch: dh_cos={dh_cos}, dw_cos={dw_cos}"
 
-    def _bench(seq_t, vocab_t):
-        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = seq_t, vocab_t
+    def _bench(seq_t, vocab_t, wide_min):
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE, head_lp._WIDE_TILE_MIN_BYTES = seq_t, vocab_t, wide_min
         for _ in range(2):
             lp, _ = head_lp.chunked_head_logprobs(
                 hidden, weight, targets, None, 1.0, logit_scale=0.196116, softcap=20.0
@@ -316,12 +316,12 @@ def check_head_logprobs_direct_bf16_weight_grad_and_bench() -> None:
         return (time.perf_counter() - t0) * 1e3 / 5
 
     try:
-        ms_wide = _bench(old_seq, old_vocab)
-        ms_old = _bench(4095, 16383)
+        ms_wide = _bench(old_seq, old_vocab, old_wide)
+        ms_old = _bench(1400, 16384, 1 << 60)
     finally:
-        head_lp.SEQ_TILE, head_lp.VOCAB_TILE = old_seq, old_vocab
+        head_lp.SEQ_TILE, head_lp.VOCAB_TILE, head_lp._WIDE_TILE_MIN_BYTES = old_seq, old_vocab, old_wide
     log(
-        f"  head_logprobs [2800, 6656]x202k: old_fp32_tile={ms_old:.2f} ms, "
+        f"  head_logprobs [2800, 6656]x202k: multi_tile_fp32={ms_old:.2f} ms, "
         f"wide_direct_bf16={ms_wide:.2f} ms (peak_delta={peak_opt_gib:.2f} GiB, "
         f"dh_cos={dh_cos:.6f}, dw_cos={dw_cos:.6f}) PASS"
     )

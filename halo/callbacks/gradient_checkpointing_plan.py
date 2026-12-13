@@ -412,13 +412,13 @@ class _RelaxedMicrobatch:
 
 def _fsdp_zero2_unsharded_bytes(model) -> int:
     """Bytes of unsharded parameter buffers held across forward and backward by active FSDP2 ZeRO-2
-    (``reshard_after_forward=False``) groups. Called before ``zero_grad()`` so unused isolated media groups
+    (``post_forward_mesh_info is None``) groups. Called before ``zero_grad()`` so unused isolated media groups
     (whose gradients stay ``None``) are excluded. These buffers stay constant regardless of micro-batch token count."""
     if model is None:
         return 0
     total = 0
     for group in fsdp2_param_groups(model):
-        if group.reshard_after_forward:
+        if group.post_forward_mesh_info is not None:
             continue
         if not any(fp.sharded_param.grad is not None for fp in group.fsdp_params):
             continue
@@ -496,9 +496,9 @@ class TokenScaledCheckpointingCallback(TrainerCallback):
         if is_global_main_process():
             gib = 2**30
             logger.info(
-                f"Token-scaled checkpointing: every_n_layers {self.every_n_layers} -> {every_n} (0 = off) for "
-                f"{world_tokens} tokens ({self._measured_tokens} measured), predicted peak {predicted / gib:.2f} GiB "
-                f"against a {self._budget / gib:.2f} GiB budget."
+                f"Token-scaled checkpointing: every_n_layers {self.every_n_layers} -> {every_n} "
+                f"(0 = off, -k = uncheck every kth) for {world_tokens} tokens ({self._measured_tokens} measured), "
+                f"predicted peak {predicted / gib:.2f} GiB against a {self._budget / gib:.2f} GiB budget."
             )
         self.every_n_layers = every_n
 

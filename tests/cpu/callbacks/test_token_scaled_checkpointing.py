@@ -560,8 +560,8 @@ def test_expandable_segments_budget_avoids_multiplicative_fragmentation_haircut(
     default_budget = plan_budget_bytes(step, total, ep_group_size=1)
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     expandable_budget = plan_budget_bytes(step, total, ep_group_size=1)
-    assert expandable_budget > default_budget + 10 * 2**30
-    assert expandable_budget < int(total * 0.90)
+    assert expandable_budget > default_budget + 5 * 2**30
+    assert expandable_budget < int(total * DENSE_BUDGET_FRACTION)
 
 
 def test_fsdp_zero2_static_bytes_prevents_over_scaling_constant_unsharded_weights(monkeypatch):
