@@ -152,3 +152,7 @@ def test_record_moments_batch_is_bit_exact_to_scalar_moments(monkeypatch):
         assert out_batch[key] == pytest.approx(out_ref[key], rel=0.0, abs=0.0), (
             f"bit mismatch for {key}: {out_batch[key]} != {out_ref[key]}"
         )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

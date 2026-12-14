@@ -342,3 +342,7 @@ def test_packed_position_ids_give_each_document_the_query_scale_it_has_alone():
     assert not torch.equal(packed, get_llama_4_attn_scale(torch.arange(sum(lengths))[None], beta, window)), (
         "the scale must move across the window, or the check proves nothing"
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

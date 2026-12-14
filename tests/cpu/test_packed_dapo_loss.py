@@ -275,3 +275,7 @@ def test_record_packed_sign_metrics_matches_stock_sign_metrics(kl_beta):
         assert logged_packed[key] == pytest.approx(logged_stock[key], abs=1e-6, rel=1e-6), (
             f"sign metric mismatch on {key}: {logged_packed[key]} != {logged_stock[key]}"
         )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

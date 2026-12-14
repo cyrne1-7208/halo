@@ -13,8 +13,6 @@ from halo.models.families.qwen3_cudagraph import (
     select_bucket,
 )
 
-pytestmark = pytest.mark.cpu
-
 _OK = {"loss_type": "dapo", "pg_objective": "standard", "kl_beta": 0.0}
 
 
@@ -121,3 +119,7 @@ def test_in_graph_dapo_matches_packed_reference(pg_objective, min_log_prob, adva
     torch.testing.assert_close(ws.dlogps_buf[:c_real], lp_ref.grad)
     assert torch.count_nonzero(ws.dlogps_buf[c_real:]) == 0
     torch.testing.assert_close(sums, sign_rows[:, 0])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
