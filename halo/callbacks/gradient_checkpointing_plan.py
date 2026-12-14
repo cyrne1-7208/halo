@@ -1,5 +1,6 @@
 """``gradient_checkpointing_plan: auto``: measure one fully checkpointed step, agree a lighter policy across the world,
-apply it from the next step, and record it in ``output_dir``, whose unfinished plan floors the next run's."""
+apply it from the next step, and record it in ``output_dir``, whose unfinished plan floors the next run's. The
+token-scaled plan re-prices that step before every later micro-batch, for rows that vary in token count."""
 
 from __future__ import annotations
 
@@ -17,23 +18,32 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.distributed.fsdp import fsdp2_param_groups
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    CALIBRATED_SAFETY,
+    MAX_RETAINED_SHARE,
+    PEAK_GUARD_FRACTION,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
+    TOKEN_SCALED_SAFETY,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
+    calibrate_retained_share,
     candidate_policies,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
+    refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
+    scale_step_memory,
+    token_scaled_candidate_policies,
 )
 from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
@@ -234,12 +244,16 @@ def build_plan_context(
     *,
     packed_rows: bool,
     multimodal_rows: bool,
+    gradient_checkpointing: bool | None = None,
 ) -> PlanContext:
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
+    gc_enabled = (
+        bool(training_config.gradient_checkpointing) if gradient_checkpointing is None else gradient_checkpointing
+    )
     return PlanContext(
         num_layers=len(plan_layers(model)),
-        gradient_checkpointing=bool(training_config.gradient_checkpointing),
+        gradient_checkpointing=gc_enabled,
         every_n_layers_configured="every_n_layers" in gc_kwargs,
         offload=bool(gc_kwargs.get("offload", False)),
         pp_size=parallelism_config.pp_size,
@@ -385,3 +399,217 @@ def build_gradient_checkpointing_plan_callback(
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+
+
+@dataclass(frozen=True)
+class _RelaxedMicrobatch:
+    """The micro-batch of a step with the highest prediction among those run with some layer unchecked."""
+
+    predicted: int
+    token_ratio: float
+    every_n_layers: int
+
+
+def _fsdp_zero2_unsharded_bytes(model) -> int:
+    """Bytes of unsharded parameter buffers held across forward and backward by active FSDP2 ZeRO-2
+    (``post_forward_mesh_info is None``) groups. Called before ``zero_grad()`` so unused isolated media groups
+    (whose gradients stay ``None``) are excluded. These buffers stay constant regardless of micro-batch token count."""
+    if model is None:
+        return 0
+    total = 0
+    for group in fsdp2_param_groups(model):
+        if group.post_forward_mesh_info is not None:
+            continue
+        if not any(fp.sharded_param.grad is not None for fp in group.fsdp_params):
+            continue
+        for fp in group.fsdp_params:
+            dtype = group.mp_policy.param_dtype or fp.sharded_param.dtype
+            total += fp.sharded_param.numel() * dtype.itemsize
+    return total
+
+
+class TokenScaledCheckpointingCallback(TrainerCallback):
+    """Measure this process's step :data:`MEASURE_STEP` fully checkpointed, then before every later micro-batch take
+    the least-recompute policy whose prediction, scaled from the measured step by the world's widest micro-batch token
+    count, fits the budget. The first later step run with some layer unchecked calibrates what such a layer keeps from
+    its observed peak; a later relaxed step whose peak passes :data:`PEAK_GUARD_FRACTION` of the budget drops that
+    calibration, then raises the recompute floor. Every input is world-reduced, so every rank switches at the same
+    micro-batch to the same policy, as FSDP2's gathers and DeepEP's dispatches in a recompute require.
+    :meth:`observe_microbatch` runs before each training forward."""
+
+    def __init__(self, context: PlanContext, *, total_device_bytes: int, reader: MemoryReader = CUDA_MEMORY):
+        self.context = context
+        self.total_device_bytes = total_device_bytes
+        self.reader = reader
+        self.every_n_layers = 1
+        self.retained_share = MAX_RETAINED_SHARE
+        self.safety = TOKEN_SCALED_SAFETY
+        self.floor_index = 0
+        self._steps_begun = 0
+        self._probe: StepMemoryProbe | None = None
+        self._static_bytes = 0
+        self._fsdp_zero2_bytes = 0
+        self._measured_model = None
+        self._measured_tokens = 0
+        self._measured: StepMemory | None = None
+        self._budget = 0
+        self._calibrated = False
+        self._relaxed: _RelaxedMicrobatch | None = None
+        self._policies = token_scaled_candidate_policies(context.num_layers)
+
+    def on_step_begin(self, args, state, control, model=None, **kwargs):
+        self._steps_begun += 1
+        if self._steps_begun == MEASURE_STEP:
+            self._static_bytes = self.reader.allocated()
+            self._fsdp_zero2_bytes = 0
+            self._measured_model = model
+            self._probe = StepMemoryProbe(model, self.reader)
+        elif self._measured is not None:
+            self.reader.reset_peak()
+            self._relaxed = None
+
+    def observe_microbatch(self, model, local_tokens: int) -> None:
+        """COLLECTIVE from the measured step on (one all-reduce): record the measured step's widest micro-batch, then
+        set the policy each later one fits, moving the layer flags only on a change."""
+        if self._steps_begun < MEASURE_STEP:
+            return
+        world_tokens = rank_max([local_tokens])[0]
+        if self._measured is None:
+            self._measured_tokens = max(self._measured_tokens, world_tokens)
+            return
+        token_ratio = world_tokens / max(self._measured_tokens, 1)
+        scaled = scale_step_memory(
+            self._measured,
+            self._static_bytes,
+            token_ratio,
+            safety=self.safety,
+            retained_share=self.retained_share,
+        )
+        every_n, predicted = resolve_policy(
+            scaled, self.context.num_layers, self._budget, self.floor_index, policies=self._policies
+        )
+        if every_n != 1 and (self._relaxed is None or predicted > self._relaxed.predicted):
+            self._relaxed = _RelaxedMicrobatch(predicted, token_ratio, every_n)
+        if every_n == self.every_n_layers:
+            return
+        apply_checkpointing_policy(model, every_n)
+        if is_global_main_process():
+            gib = 2**30
+            logger.info(
+                f"Token-scaled checkpointing: every_n_layers {self.every_n_layers} -> {every_n} "
+                f"(0 = off, -k = uncheck every kth) for {world_tokens} tokens ({self._measured_tokens} measured), "
+                f"predicted peak {predicted / gib:.2f} GiB against a {self._budget / gib:.2f} GiB budget."
+            )
+        self.every_n_layers = every_n
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        if self._probe is not None:
+            self._probe.mark_backward_end()
+            self._fsdp_zero2_bytes = _fsdp_zero2_unsharded_bytes(kwargs.get("model") or self._measured_model)
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if self._probe is None:
+            if self._measured is not None:
+                self._observe_step_peak(state.global_step)
+            return
+        reading, self._probe = self._probe.close(), None
+        self._measured_model = None
+        reject_across_ranks(
+            None if reading is not None else "no checkpointed layer recomputed in the measured step",
+            "The token-scaled checkpointing plan's measurement",
+        )
+        self._measured = step_memory_across_ranks(reading)
+        # Constant memory: pre-forward footprint plus active FSDP2 ZeRO-2 unsharded weight buffers held across
+        # forward/backward. World MIN so any rank with more token-dependent memory governs scaling.
+        self._static_bytes = min(rank_min([self._static_bytes + self._fsdp_zero2_bytes])[0], self._measured.peak)
+        self._budget = plan_budget_bytes(self._measured, self.total_device_bytes, self.context.ep_group_size)
+        if is_global_main_process():
+            gib = 2**30
+            zero2_note = (
+                f", including {self._fsdp_zero2_bytes / gib:.2f} GiB FSDP2 ZeRO-2 unsharded params"
+                if self._fsdp_zero2_bytes
+                else ""
+            )
+            logger.info(
+                f"Token-scaled checkpointing measured step {state.global_step} at {self._measured_tokens} tokens: peak "
+                f"{self._measured.peak / gib:.2f} GiB ({self._static_bytes / gib:.2f} GiB constant{zero2_note}), one "
+                f"layer's activations {self._measured.layer_recompute_bytes / gib:.3f} GiB, budget "
+                f"{self._budget / gib:.2f} GiB."
+            )
+
+    def _observe_step_peak(self, step: int) -> None:
+        """COLLECTIVE after a step that ran some layer unchecked (one all-reduce; ``_relaxed`` is world-uniform)."""
+        relaxed, self._relaxed = self._relaxed, None
+        if relaxed is None:
+            return
+        observed = rank_max([self.reader.peak()])[0]
+        if observed > PEAK_GUARD_FRACTION * self._budget:
+            self._tighten(step, observed, relaxed)
+        elif not self._calibrated:
+            self._calibrate(step, observed, relaxed)
+
+    def _calibrate(self, step: int, observed: int, relaxed: _RelaxedMicrobatch) -> None:
+        unpadded = scale_step_memory(self._measured, self._static_bytes, relaxed.token_ratio, safety=1.0)
+        num_layers = self.context.num_layers
+        self.retained_share = calibrate_retained_share(unpadded, num_layers, relaxed.every_n_layers, observed)
+        self.safety = CALIBRATED_SAFETY
+        self._calibrated = True
+        if is_global_main_process():
+            gib = 2**30
+            layer_bytes = self._measured.layer_recompute_bytes
+            logger.info(
+                f"Token-scaled checkpointing calibrated at step {step} (every_n_layers={relaxed.every_n_layers}): "
+                f"observed peak {observed / gib:.2f} GiB against {relaxed.predicted / gib:.2f} GiB predicted; an "
+                f"unchecked layer keeps {self.retained_share * layer_bytes / gib:.3f} GiB of the "
+                f"{layer_bytes / gib:.3f} GiB its recompute probed (share {self.retained_share:.2f}), priced with "
+                f"{CALIBRATED_SAFETY:.2f}x headroom from here."
+            )
+
+    def _tighten(self, step: int, observed: int, relaxed: _RelaxedMicrobatch) -> None:
+        """Back to the probe's pricing, or, already there, one policy more recompute from here on."""
+        self._calibrated = True
+        if self.retained_share < MAX_RETAINED_SHARE or self.safety < TOKEN_SCALED_SAFETY:
+            self.retained_share, self.safety = MAX_RETAINED_SHARE, TOKEN_SCALED_SAFETY
+            action = "drops its calibration"
+        else:
+            self.floor_index = min(self.floor_index + 1, len(self._policies) - 1)
+            action = f"floors the policy at every_n_layers={self._policies[self.floor_index]}"
+        if is_global_main_process():
+            gib = 2**30
+            logger.warning(
+                f"Token-scaled checkpointing: step {step} (every_n_layers={relaxed.every_n_layers}) peaked at "
+                f"{observed / gib:.2f} GiB, past {PEAK_GUARD_FRACTION:.0%} of the {self._budget / gib:.2f} GiB budget "
+                f"({relaxed.predicted / gib:.2f} GiB predicted), so the plan {action}."
+            )
+
+
+def build_token_scaled_checkpointing_callback(
+    training_config,
+    model,
+    parallelism_config: ParallelismConfig,
+    trainer_cls: type,
+    *,
+    multimodal_rows: bool,
+    gradient_checkpointing: bool | None = None,
+) -> TokenScaledCheckpointingCallback | None:
+    """COLLECTIVE where it builds the callback: ``None`` off CUDA or where :func:`refusal_reasons` refuses the run (its
+    rule on unpacked rows aside, as each micro-batch is priced by its own token count); else the callback, budgeted on
+    the world's smallest device. Reads config and module facts only, so every rank reaches the same verdict."""
+    if not torch.cuda.is_available():
+        return None
+    context = build_plan_context(
+        training_config,
+        model,
+        parallelism_config,
+        trainer_cls,
+        packed_rows=True,
+        multimodal_rows=multimodal_rows,
+        gradient_checkpointing=gradient_checkpointing,
+    )
+    reasons = refusal_reasons(context)
+    if reasons:
+        if is_global_main_process():
+            logger.info(f"Token-scaled checkpointing is off for this run: {'; '.join(reasons)}.")
+        return None
+    total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
+    return TokenScaledCheckpointingCallback(context, total_device_bytes=total_device_bytes)

@@ -590,11 +590,18 @@ def composite_text_layout(spec: MoEFamilySpec | None) -> CompositeTextLayout:
     return (spec.text_only_layout if spec is not None else None) or CompositeTextLayout()
 
 
-def attention_reads_row_positions(config) -> bool:
-    """Whether the text tower's attention reads a token's row index: its family says so, or it scales queries by
-    position (a nonzero llama-4 beta). Read off the tower, since a composite also wraps dense towers."""
+def attention_reads_row_index(config) -> bool:
+    """Whether the text tower's attention reads a token's index in its row rather than its position id: its family
+    says so (DeepSeek-V4's compressors). A flattened varlen row changes the index and keeps per-document position ids."""
     spec = find_moe_family_spec_for_config(config)
-    return (spec is not None and spec.attention_reads_row_positions) or llama_4_scaling_beta(config) > 0
+    return spec is not None and spec.attention_reads_row_positions
+
+
+def attention_reads_row_positions(config) -> bool:
+    """Whether the text tower's attention reads a token's row position: its row index, or a nonzero llama-4 query
+    scale (``position_ids`` of a padded row start at its left padding). Read off the tower, since a composite also
+    wraps dense towers."""
+    return attention_reads_row_index(config) or llama_4_scaling_beta(config) > 0
 
 
 def wraps_experts(config, *, ep_layers_requested: bool) -> bool:

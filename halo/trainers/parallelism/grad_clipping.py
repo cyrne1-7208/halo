@@ -12,6 +12,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
@@ -122,6 +123,45 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
+    def _install_local_deferred_clip(self) -> None:
+        """Single-rank clip that hands its clip coefficient to an optimizer supporting ``defer_grad_scale``
+        (AdamWBF16) instead of launching an extra ``_foreach_mul_`` pass over every gradient."""
+        base_clip = self.accelerator.clip_grad_norm_
+
+        def deferred_clip_grad_norm_(parameters, max_norm, norm_type=2):
+            if (
+                not env_flag("HALO_DEFER_GRAD_CLIP_SCALE", True)
+                or norm_type != 2
+                or getattr(self.accelerator, "scaler", None) is not None
+            ):
+                return base_clip(parameters, max_norm, norm_type)
+            params = trainable_clip_params(parameters)
+            if not params:
+                return torch.tensor(0.0, device=current_device())
+            deferred = self._grad_scale_deferring_optimizer(params)
+            if deferred is None:
+                return base_clip(params, max_norm, norm_type)
+            arena = getattr(self.accelerator.unwrap_model(self.model), "_halo_grad_arena", None)
+            if arena is not None:
+                reg_ids = set(arena.linear_bufs) | set(arena.norm_bufs)
+                param_ids = {id(p) for p in params}
+                if reg_ids <= param_ids:
+                    fallback_grads = local_grad_shards([p for p in params if id(p) not in reg_ids])
+                    total_norm = arena.finalize_total_norm_sq(fallback_grads=fallback_grads).sqrt()
+                    if is_clipping_enabled(max_norm):
+                        deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+                    return total_norm
+            shards = local_grad_shards(params)
+            if not shards:
+                return torch.tensor(0.0, device=params[0].device)
+            norms = torch._foreach_norm(shards, dtype=torch.float32)
+            total_norm = torch.linalg.vector_norm(torch.stack(norms))
+            if is_clipping_enabled(max_norm):
+                deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+            return total_norm
+
+        self.accelerator.clip_grad_norm_ = deferred_clip_grad_norm_
+
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
@@ -137,7 +177,8 @@ class GradientClippingMixin:
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
+            defer_enabled = defer_to_optimizer and env_flag("HALO_DEFER_GRAD_CLIP_SCALE", True)
+            deferred = self._grad_scale_deferring_optimizer(params) if defer_enabled else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:

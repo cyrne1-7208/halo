@@ -124,8 +124,11 @@ class _RankFold:
 
     def __init__(self, records: Records) -> None:
         self._folded: dict[tuple[str, int], Count] = {}
+        self._device_vector: torch.Tensor | None = None
+        self._device_addresses: list[tuple[str, int]] = []
         on_device: list[tuple[tuple[str, int], Callable, list[Count]]] = []
-        for key, (kind, rows) in records.items():
+        for key in sorted(records):
+            kind, rows = records[key]
             for column, fold in enumerate(_KINDS[kind][0] or ()):
                 values = [row[column] for row in rows]
                 if any(torch.is_tensor(value) for value in values):
@@ -166,12 +169,40 @@ class _RankFold:
         ]
         grid = _column(cells, self.device).view(depth, len(ordered))
         grid[:, first_min:].neg_()
-        parts = [_compensated_sum(grid[:, :summed])] if summed else []
-        if summed < len(ordered):
-            parts.append(_first_max(grid[:, summed:]))
-        folded = torch.cat(parts)
+        if depth == 1:
+            folded = grid[0]
+        else:
+            parts = [_compensated_sum(grid[:, :summed])] if summed else []
+            if summed < len(ordered):
+                parts.append(_first_max(grid[:, summed:]))
+            folded = torch.cat(parts)
+        self._device_vector = folded
+        self._device_addresses = [address for address, _, _ in ordered]
         for index, (address, _, _) in enumerate(ordered):
             self._folded[address] = folded[index]
+
+    def single_rank_columns(self, layout: Schema) -> tuple[list[float], list[float]]:
+        """Read ``layout``'s summed and max-folded columns on a single rank with at most one D2H of
+        ``_device_vector`` and zero duplicate ``_column`` staging."""
+        host_values: dict[tuple[str, int], float] = {}
+        if self._device_vector is not None:
+            for address, value in zip(self._device_addresses, self._device_vector.tolist(), strict=True):
+                host_values[address] = value
+        sums: list[float] = []
+        maxes: list[float] = []
+        for key, kind in layout:
+            for column, fold in enumerate(_KINDS[kind][0] or ()):
+                addr = (key, column)
+                if addr in host_values:
+                    value = host_values[addr]
+                else:
+                    raw = self._folded.get(addr)
+                    value = (-math.inf if fold in _MAX_SIGNS else 0.0) if raw is None else float(raw)
+                if fold in _MAX_SIGNS:
+                    maxes.append(value)
+                else:
+                    sums.append(value)
+        return sums, maxes
 
 
 def _gathered(payload: object, group: dist.ProcessGroup | None) -> list:
@@ -221,17 +252,23 @@ def _all_reduce_columns(
 ) -> tuple[list[float], list[float], list[float]]:
     """COLLECTIVE over ``group``: ``header`` and the summed columns in one float64 SUM all-reduce, the max-folded ones
     in one MAX all-reduce, read back in one host sync."""
+    if not is_multi_rank_run():
+        if not (header or layout):
+            return [], [], []
+        sums_f, maxes_f = rank_fold.single_rank_columns(layout)
+        if not (header or sums_f or maxes_f):
+            return [], [], []
+        return [float(h) for h in header], sums_f, maxes_f
     sums, maxes = rank_fold.columns(layout)
     if not (header or sums or maxes):
         return [], [], []
     columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
     summed = len(header) + len(sums)
-    if is_multi_rank_run():
-        columns = columns.to(collective_device(group))
-        if summed:
-            dist.all_reduce(columns[:summed], group=group)
-        if maxes:
-            dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
+    columns = columns.to(collective_device(group))
+    if summed:
+        dist.all_reduce(columns[:summed], group=group)
+    if maxes:
+        dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
     reduced = columns.tolist()
     return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
 
@@ -308,6 +345,10 @@ def _world_states(
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
+    if not values:
+        return []
+    if not is_multi_rank_run() and all(not torch.is_tensor(v) or v.device.type == "cpu" for v in values):
+        return [float(v) for v in values]
     local = _column(values, _home_device(values) or collective_device())
     if is_multi_rank_run():
         local = local.to(collective_device())
@@ -365,6 +406,19 @@ class WorldMetrics:
         inside = torch.where(mask, values, 0.0)
         low, high = torch.where(mask, values, math.inf).min(), torch.where(mask, values, -math.inf).max()
         self._record(key, "moments", inside.sum(), (inside * inside).sum(), mask.sum(), low, high)
+
+    def record_moments_batch(
+        self,
+        keys: Sequence[str],
+        totals: torch.Tensor,
+        squares: torch.Tensor,
+        counts: torch.Tensor,
+        lows: torch.Tensor,
+        highs: torch.Tensor,
+    ) -> None:
+        """Record pre-reduced ``[M]`` moment columns (sum, sum-of-squares, count, min, max) for ``keys``."""
+        for index, key in enumerate(keys):
+            self._record(key, "moments", totals[index], squares[index], counts[index], lows[index], highs[index])
 
     def percentile(self, key: str, value: Count, q: float) -> None:
         """One value of the population whose ``q``-th percentile (``q`` in [0, 100]) the key reports."""

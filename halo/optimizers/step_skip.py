@@ -29,6 +29,8 @@ class DeviceStepSkipMixin:
         before_step, self._state_before_step = self._state_before_step, None
         if not skipped:
             return
+        if hasattr(self, "clear_deferred_grad_scale"):
+            self.clear_deferred_grad_scale()
         if before_step is None:
             raise RuntimeError(
                 f"{type(self).__name__}.settle_step: the last step ran without a skip flag, so it recorded no state "

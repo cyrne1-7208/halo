@@ -29,6 +29,8 @@ Online and environmental GRPO take a full-weight sync of these releases on both 
 
 ## Status
 
+Offline GRPO packs its micro-batches into one varlen row: the llama-4 query scale reads per-document `position_ids`, so packed scores equal row-alone scores.
+
 On 8× H200 (the 1.3.0rc2 Hopper image), the SFT, SMPO and DPO recipes each ran 20 steps under FSDP2. SFT resolves to FA3, and the preference scripts to SDPA, where cuDNN SDPA is off on this cuDNN and no step was skipped. The SFT runs read the first 4,000 UltraChat rows, and SMPO and DPO the first 2,048 Tulu-3 rows less the 7 with an empty reply. Peak allocated and reserved are rank 0's (`enable_efficiency_metrics`), and the last column is what `nvidia-smi` showed in use across the eight GPUs:
 
 | Recipe | Attention | Loss, first → last | tok/s per rank | Peak allocated | Reserved | In use |

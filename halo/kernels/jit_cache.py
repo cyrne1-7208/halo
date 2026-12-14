@@ -80,3 +80,4 @@ def ensure_fa4_kernel_cache_env() -> None:
     os.environ.setdefault("CUTE_DSL_ENABLE_TVM_FFI", "1")
     pin_liger_impls()
     anchor_jit_cache_dir("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", "flash_attn_cute_dsl_cache")
+    anchor_jit_cache_dir("QUACK_CACHE_DIR", "quack_cache")

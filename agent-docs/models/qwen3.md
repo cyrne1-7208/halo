@@ -8,7 +8,7 @@ Qwen3.5 / Qwen3.6 share the name prefix but use a different `Qwen3_5*` class hie
 
 ## Qwen3 dense
 
-Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no patching.
+Standard transformer with GQA, RoPE, SwiGLU MLP, on stock `Qwen3ForCausalLM` with three [fused forwards](#fused-forwards).
 
 - FSDP2 is the default under torchrun; under `accelerate launch` the `--config_file` decides.
 - TP runs HF's native `tp_plan="auto"`, which shards attention and MLP.
@@ -16,6 +16,25 @@ Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no pa
 - PP is registered for the dense family; the tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and
   up split ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 - LoRA runs under FSDP/DP and CP and is rejected at construction under TP ([PEFT](../optimization/peft.md#parallelism-compatibility)).
+
+### Fused forwards
+
+`halo/models/families/qwen3.py` replaces three forwards at load, unless `HALO_QWEN3_FUSED_OPS=0`
+([Environment variables](../reference/configuration-reference.md#environment-variables)). Each runs upstream's off
+CUDA and on any call its fast path does not take.
+
+- `Qwen3RMSNorm` runs Liger's kernel in upstream's rounding (`llama` casting), where its weight and input share a
+  dtype, and `Qwen3MLP` the Triton SwiGLU (`GluCombine`). Under `use_liger_kernel` (the default) Liger's applier builds
+  its own classes in their place, so these two serve runs with Liger off.
+- `Qwen3Attention` takes a packed row: one `[1, N]` batch carrying the `cu_seq_lens` set, as Offline GRPO's packed
+  scoring passes it, with no mask, no cache and no live dropout, under FA2 or FA3. The projections are viewed as
+  `[N, heads, head_dim]`, both QK-norms and RoPE run as one `torch.compile` op with no transpose, and the flash varlen
+  kernel is called directly, with transformers' sliding window and `FLASH_ATTENTION_DETERMINISTIC`. FA4 keeps
+  upstream's path. A multi-rank load compiles the op in its no-grad and grad forms (`warm_attention_kernels`), so no
+  rank compiles it while its peers wait; a single rank compiles it at first use, in Offline GRPO's packed warm-up.
+
+The fused ops round once where the eager chain rounds after each op, so they match upstream to bf16 tolerance, not
+bit for bit; `tests/gpu/models/test_qwen3_patches.py` holds the parity checks.
 
 ### Configs
 

@@ -1,4 +1,5 @@
-"""Offline GRPO's construction refusals, run before the trainer loads its model or tokenizes its data."""
+"""Offline GRPO's construction refusals, run before the trainer loads its model or tokenizes its data, and the verdict
+on scoring its micro-batches as packed varlen rows, read off the loaded model."""
 
 from collections.abc import Mapping
 
@@ -6,13 +7,19 @@ from datasets import Dataset
 from transformers import ProcessorMixin
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
+from halo.env import env_flag
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.layout import compressed_layer_types, has_gated_delta_net_layers
+from halo.models.attention.selection import effective_attn_implementation, fa4_varlen_refusal
 from halo.models.introspection.context_window import is_bounded_length
-from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.moe.family_specs import attention_reads_row_index, attention_reads_row_positions
+from halo.models.segment_markers import GDN_SEGMENT_AWARE_BACKENDS, find_unmarked_sequence_mixer
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.logprob_scoring import uses_dense_rows
 from halo.trainers.grpo.offline.reference import ReferenceMode
+from halo.trainers.grpo.packed_forward import supports_varlen_rows
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
 
@@ -129,6 +136,39 @@ def forwards_rows_alone(args, parallelism_config, config) -> bool:
             f"pipeline_parallel_size to take the per-row scorer."
         )
     return False
+
+
+def packed_scoring_refusal(model, parallelism_config, *, is_vlm: bool) -> str | None:
+    """Why the training forwards cannot score each micro-batch as one flattened varlen row, or ``None``. Reads the
+    environment, the parallel layout, the config and the loaded backend only, so every rank reaches the same verdict
+    where the environment agrees."""
+    config = model.config
+    attn_impl = effective_attn_implementation(config)
+    if not env_flag("HALO_OFFLINE_GRPO_PACKED", True):
+        return "HALO_OFFLINE_GRPO_PACKED is off"
+    if is_vlm:
+        return "image rows hold row-major vision tensors, which no document of a flattened row can be cut from"
+    if parallelism_config.is_cp_mode:
+        return "context parallelism shards every row's tokens across its ranks"
+    if parallelism_config.is_pp_mode:
+        return "pipeline stages forward the collated batch whole"
+    if attention_reads_row_index(config):
+        return "its attention reads a token's row index, which a flattened row changes"
+    if (mixer := find_unmarked_sequence_mixer(config)) is not None:
+        return f"its {mixer} receive no document boundary"
+    if compressed := compressed_layer_types(config):
+        return f"its {compressed} layers pool KV over windows cut at fixed row indices"
+    if has_gated_delta_net_layers(config) and (
+        missing := [name for name, is_available in GDN_SEGMENT_AWARE_BACKENDS if not is_available()]
+    ):
+        return f"its GatedDeltaNet layers need {missing} to read the document markers"
+    if not supports_varlen_rows(config):
+        return f"attn_implementation={attn_impl!r} keeps no documents apart on the cu_seq_lens set alone"
+    if attn_impl == "flash_attention_4" and (refused := fa4_varlen_refusal(config)) is not None:
+        return f"FlashAttention-4's varlen kernels are not validated with {refused}"
+    if has_live_attention_sinks(model) and attn_impl != "flash_attention_4":
+        return f"its live attention sinks reach no varlen kernel under {attn_impl!r}"
+    return None
 
 
 def resolve_pp_max_length(args, parallelism_config) -> int | None:

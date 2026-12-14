@@ -40,6 +40,8 @@ class HeadProjector:
     adapters: tuple[_HeadAdapter, ...]
     transform: HeadTransform
     casts_adapter_input: bool
+    grad_buf_weight: torch.Tensor | None = None
+    arena: object | None = None
 
     @property
     def width(self) -> int:
@@ -100,6 +102,8 @@ class HeadProjector:
                 LowRankDelta(x, adapter.lora_a, adapter.lora_b, adapter.scaling)
                 for adapter, x in zip(self.adapters, dropped, strict=True)
             ],
+            grad_buf_weight=self.grad_buf_weight if not self.adapters else None,
+            arena=self.arena if not self.adapters else None,
         )
 
 
@@ -148,12 +152,27 @@ class OutputEmbedding:
                 )
                 for adapter in _active_adapters(tuner)
             )
+        weight = gathered(self.linear.weight)
+        arena = getattr(self.linear.weight, "_halo_grad_arena", None)
+        grad_buf_weight = (
+            arena.lm_head_buf
+            if (
+                arena is not None
+                and not adapters
+                and rows == slice(None)
+                and weight is self.linear.weight
+                and arena.lm_head_buf is not None
+            )
+            else None
+        )
         return HeadProjector(
-            weight=gathered(self.linear.weight),
+            weight=weight,
             bias=gathered(getattr(self.linear, "bias", None)),
             adapters=adapters,
             transform=self.transform,
             casts_adapter_input=getattr(tuner, "cast_input_dtype_enabled", True),
+            grad_buf_weight=grad_buf_weight,
+            arena=arena if grad_buf_weight is not None else None,
         )
 
 

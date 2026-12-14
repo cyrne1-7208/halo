@@ -26,7 +26,7 @@ from halo.entrypoints.data_setup import (
 )
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
-    default_padded_attn_implementation,
+    default_offline_grpo_attn_implementation,
     install_resolved_tokenizer,
     load_export_processor,
     load_model_and_tokenizer,
@@ -180,9 +180,13 @@ def main():
         presharded=dataset_presharded,
     )
 
-    # Padded batches: the CP collator right-pads full rows, the non-CP layout left-pads prompts.
-    requested_attn = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
+    # Padded batches unless packed varlen scoring runs on Hopper (FA3 varlen outperforms Hopper's cuDNN-off SDPA).
+    requested_attn = default_offline_grpo_attn_implementation(
+        model_config,
+        sinks_reset=args.reset_sinks,
+        context_parallel=parallelism_config.is_cp_mode,
+        pipeline_parallel=parallelism_config.is_pp_mode,
+        is_vlm=is_vlm,
     )
     if is_vlm:
         _reject_image_batches_cut_per_row(

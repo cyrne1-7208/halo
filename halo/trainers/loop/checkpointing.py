@@ -1,6 +1,7 @@
 """Checkpoint save and resume orchestration. Rotation waits until the sidecars are on disk, and zero-arg ``super()``
 calls must resolve past every sibling mixin to the base Trainer."""
 
+import gc
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from halo.checkpoint.parallel.writing import save_pretrained_on_save_rank
 from halo.checkpoint.weights_source import config_schema_source, weights_read_at
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.env import env_flag
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.tokenizer_setup import pristine_model_max_length
 from halo.models.attention.gpt_oss_sinks import gpt_oss_sinks_restored
@@ -44,6 +46,9 @@ from halo.runtime.filesystem import fs_aware_makedirs, is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+_GC_TRAIN_THRESHOLDS = (50000, 10, 10)
 
 
 class CheckpointingMixin:
@@ -63,7 +68,17 @@ class CheckpointingMixin:
             resume_from_checkpoint = resolve_resume_checkpoint(self.args.output_dir)
             if resume_from_checkpoint is None:
                 raise ValueError(f"No valid checkpoint found in output directory ({self.args.output_dir})")
-        return super().train(resume_from_checkpoint, *args, **kwargs)
+        if not env_flag("HALO_GC_FREEZE", True):
+            return super().train(resume_from_checkpoint, *args, **kwargs)
+        prev_thresholds = gc.get_threshold()
+        gc.collect()
+        gc.freeze()
+        gc.set_threshold(*_GC_TRAIN_THRESHOLDS)
+        try:
+            return super().train(resume_from_checkpoint, *args, **kwargs)
+        finally:
+            gc.set_threshold(*prev_thresholds)
+            gc.unfreeze()
 
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Save under ``pristine_model_max_length``, or the run's sequence budget pinned on the tokenizer would persist
