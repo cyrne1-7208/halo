@@ -73,9 +73,9 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
-_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
-_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
+_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (80, 90, 100, 103))
+# Ampere, Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
+_CAPABILITIES = ((8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
 _SSA_NAME = re.compile(r"%[\w.]+")
@@ -342,9 +342,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_only_validated_capabilities_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -352,10 +352,12 @@ def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_mino
     ("parameter", "major_minor", "named_step"),
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (9, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (_CudaParameter, (8, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
+        (_CudaParameter, (12, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "off_cuda"],
+    ids=["sm103", "sm90", "sm80", "sm120", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -371,7 +373,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0)], ids=["sm100", "sm90"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (12, 0)], ids=["sm100", "sm90", "sm120"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -383,7 +385,7 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
-    sizes = [32] * 250 + [33] * 5 + [0] + [32] * 262 + [33] * 5
+    sizes = [32] * 500 + [33] * 5 + [0] + [32] * 524 + [33] * 5
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
     optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
 
@@ -407,13 +409,13 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
 
         aligned = [id(p) for p, n in zip(params, sizes, strict=True) if n == 32]
         odd = [id(p) for p, n in zip(params, sizes, strict=True) if n == 33]
-        if major_minor == (10, 0):
+        if major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
             cap = _MAX_TENSORS_PER_LAUNCH
             expected = [aligned[:cap], aligned[cap : 2 * cap], odd]
         else:
             expected = [[id(p)] for p, n in zip(params, sizes, strict=True) if n]
         assert [[id(update.param) for update in updates] for updates, _, _, _ in launches] == expected, step
-        width = _MAX_TENSORS_PER_LAUNCH if major_minor == (10, 0) else 1
+        width = _MAX_TENSORS_PER_LAUNCH if major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES else 1
         assert {table_size for *_, table_size in launches} == {width}, "every launch searches the device's full table"
         assert all(
             launched is None if scale is None else torch.equal(launched, scale) for _, _, launched, _ in launches
@@ -524,7 +526,15 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+                "EVICT_FIRST",
+            ),
             "constexpr",
         ),
     }
@@ -541,6 +551,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
             else 1,
             "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
+            "EVICT_FIRST": False,
             **specialization,
         },
         (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
@@ -553,7 +564,13 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         )
 
     def float_ops(ptx: str) -> collections.Counter:
-        return collections.Counter(op for op in _FLOAT_OP.findall(ptx) if ".f32" in op or ".bf16" in op)
+        lanes = collections.Counter()
+        for op in _FLOAT_OP.findall(ptx):
+            if ".f32" not in op and ".bf16" not in op:
+                continue
+            packed = ".f32x2" in op or ".bf16x2" in op
+            lanes[op.replace(".f32x2", ".f32").replace(".bf16x2", ".bf16")] += 2 if packed else 1
+        return lanes
 
     expected = data_accesses(oracle["ptx"])
     vectorized = divisible[0] and any(divisible[1:])

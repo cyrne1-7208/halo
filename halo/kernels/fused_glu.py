@@ -131,6 +131,7 @@ def _glu_fwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    ROUND_ACTIVATED: tl.constexpr = False,
 ):
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
@@ -139,12 +140,18 @@ def _glu_fwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
+        gate_raw = tl.load(gate_ptr + row * stride_gate + cols, mask=mask)
+        gate = gate_raw.to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
-            out = gate * tl.sigmoid(gate) * up
+            activated = gate * tl.sigmoid(gate)
+            if ROUND_ACTIVATED:
+                activated = activated.to(gate_raw.dtype).to(tl.float32)
+            out = activated * up
         elif ACTIVATION == 1:
             activated, _ = _gelu_tanh_terms(gate)
+            if ROUND_ACTIVATED:
+                activated = activated.to(gate_raw.dtype).to(tl.float32)
             out = activated * up
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
@@ -172,6 +179,7 @@ def _glu_bwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    ROUND_ACTIVATED: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -179,16 +187,21 @@ def _glu_bwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
+        gate_raw = tl.load(gate_ptr + row * stride_gate + cols, mask=mask)
+        gate = gate_raw.to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
         dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
             activated = gate * sigmoid
+            if ROUND_ACTIVATED:
+                activated = activated.to(gate_raw.dtype).to(tl.float32)
             dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
             dup = dout * activated
         elif ACTIVATION == 1:
             activated, tanh_inner = _gelu_tanh_terms(gate)
+            if ROUND_ACTIVATED:
+                activated = activated.to(gate_raw.dtype).to(tl.float32)
             inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
@@ -218,6 +231,7 @@ def _kernel_args(combine: GluCombine) -> dict:
         "ACTIVATION": combine.activation,
         "CLAMP_ACTIVATED": combine.clamp_activated,
         "UP_PLUS_ONE": combine.up_plus_one,
+        "ROUND_ACTIVATED": combine.round_activated,
     }
 
 
@@ -313,14 +327,15 @@ class GluCombine:
     limit: float = 0.0
     clamp_activated: bool = False
     up_plus_one: bool = False
+    round_activated: bool = False
 
     @classmethod
-    def silu(cls) -> GluCombine:
-        return cls(_SILU)
+    def silu(cls, *, round_activated: bool = False) -> GluCombine:
+        return cls(_SILU, round_activated=round_activated)
 
     @classmethod
-    def gelu_tanh(cls) -> GluCombine:
-        return cls(_GELU_TANH)
+    def gelu_tanh(cls, *, round_activated: bool = False) -> GluCombine:
+        return cls(_GELU_TANH, round_activated=round_activated)
 
     @classmethod
     def clamped_silu(cls, limit: float, *, clamp_activated: bool = False) -> GluCombine:
@@ -361,12 +376,12 @@ class GluCombine:
         return clamped_silu_mul_eager(gate, up, self.limit)
 
 
-def resolve_fused_glu_mul(act_fn: object) -> GluCombine | None:
+def resolve_fused_glu_mul(act_fn: object, *, round_activated: bool = False) -> GluCombine | None:
     """The fused combine computing ``act_fn(gate) * up``, or None for the eager ``act_fn`` combine."""
     if is_silu_activation(act_fn):
-        return GluCombine.silu()
+        return GluCombine.silu(round_activated=round_activated)
     if is_gelu_tanh_activation(act_fn):
-        return GluCombine.gelu_tanh()
+        return GluCombine.gelu_tanh(round_activated=round_activated)
     return None
 
 

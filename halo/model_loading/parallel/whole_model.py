@@ -179,10 +179,11 @@ def resolve_trainer_model(model, args, *, parallelism_config: ParallelismConfig 
 
 
 def _warm_then_join(*warmups: Callable[[], None]) -> None:
-    """COLLECTIVE: run rank-local warm-ups behind :func:`barrier_on_exit`, a no-op below world 2. A first-use JIT
-    (~10s) lets peers race into the next collective; world size is the only condition every rank evaluates
-    identically."""
+    """COLLECTIVE: run rank-local warm-ups behind :func:`barrier_on_exit` above world 1. Single-process runs still
+    pre-compile kernels at load time so step 1 pays no JIT stall, skipping only the distributed barrier."""
     if get_global_world_size() <= 1:
+        for warmup in warmups:
+            warmup()
         return
     with barrier_on_exit("Attention kernel warm-up"):
         for warmup in warmups:

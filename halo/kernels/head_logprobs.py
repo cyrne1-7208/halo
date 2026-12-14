@@ -7,7 +7,13 @@ from dataclasses import dataclass
 
 import torch
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
+from halo.kernels.quack_grpo_head import (
+    plain_head_eligible,
+    quack_grpo_head_logprobs,
+    quack_scaled_exp_available,
+)
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
 # leave the sweep launch-bound on large-vocabulary models. High-memory GPUs (>=75 GiB) widen the sequence tile to 8192
@@ -468,6 +474,8 @@ def chunked_head_logprobs(
     softcap: float | None = None,
     compute_entropy: bool = False,
     low_rank: Sequence[LowRankDelta] = (),
+    grad_buf_weight: torch.Tensor | None = None,
+    arena: object | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``(logps, entropy)`` of ``targets`` under ``softcap(logit_scale · (hidden @ weight.T + Σ delta + bias)) /
     temperature``, each ``low_rank`` delta's ``inputs`` shaped like ``hidden``. ``hidden`` ``(..., H)`` and ``weight``
@@ -479,6 +487,41 @@ def chunked_head_logprobs(
     _validate_low_rank(hidden, weight, low_rank)
     multi = targets.dim() > 1 and targets.shape[:-1] == hidden.shape[:-1]
     flat_targets = targets.reshape(-1, targets.shape[-1]) if multi else targets.reshape(-1)
+    if not multi and env_flag("HALO_FULL_HEAD_LOGPROBS", True):
+        flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+        prefer_scaled_exp = env_flag("HALO_QUACK_SCALED_EXP_HEAD", True) and quack_scaled_exp_available(
+            flat_hidden.device, vocab_size=weight.shape[0], hidden_size=weight.shape[1]
+        )
+        if plain_head_eligible(
+            flat_hidden,
+            weight,
+            flat_targets,
+            bias,
+            temperature,
+            logit_scale=logit_scale,
+            softcap=softcap,
+            compute_entropy=compute_entropy,
+            low_rank=low_rank,
+            scaled_exp=prefer_scaled_exp,
+        ):
+            logps = quack_grpo_head_logprobs(
+                flat_hidden,
+                weight,
+                flat_targets,
+                grad_buf_lm_head=grad_buf_weight,
+                arena=arena,
+                prefer_scaled_exp=prefer_scaled_exp,
+                prefer_quack_ce=env_flag("HALO_QUACK_CE_FWD", True),
+            )
+            return logps.reshape(targets.shape), None
+    # Fallback to chunked head uses standard autograd AccumulateGrad (+=), so clear an overwrite-mode arena buffer.
+    if (
+        grad_buf_weight is not None
+        and torch.is_grad_enabled()
+        and weight.requires_grad
+        and (arena is None or getattr(arena, "overwrite", True))
+    ):
+        grad_buf_weight.zero_()
     low_rank_tensors = [
         tensor
         for delta in low_rank

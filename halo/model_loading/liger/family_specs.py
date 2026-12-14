@@ -40,6 +40,8 @@ class LigerFamilySpec:
     # MLP classes whose forward is exactly `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/
     # `down_proj`. A clamped, scaled or differently-named GLU must not be listed.
     glu_mlp: tuple[str, ...] = ()
+    # Round the activated gate to the input dtype before multiplying by `up`, matching LigerSwiGLUMLP to 0 ULP.
+    glu_round_activated: bool = False
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
@@ -240,6 +242,16 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.qwen4_moe.modeling_qwen4_moe",
         causal_lm=("Qwen4MoeForCausalLM",),
         router_aux_loss_in_head=True,
+    ),
+    # Qwen3 (dense): upstream owns RMSNorm, RoPE and the loss; SwiGLU is taken over on Halo's fused GLU kernel
+    # with input-dtype activation rounding (matching LigerSwiGLUMLP to 0 ULP) so Qwen3MLP keeps its own class.
+    LigerFamilySpec(
+        model_types=("qwen3",),
+        modeling_module="transformers.models.qwen3.modeling_qwen3",
+        glu_mlp=("Qwen3MLP",),
+        glu_round_activated=True,
+        delegates_to_upstream=True,
+        upstream_off=("swiglu",),
     ),
     # Qwen3 MoE: upstream owns every role but the norms, which take torch's fused kernel in the llama mode
     # (a launch-bound kernel at these shapes, cheaper per call than LigerRMSNorm).

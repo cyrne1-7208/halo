@@ -17,12 +17,15 @@ _STOCK_FORWARDS = {
     qwen3._RMS_NORM: qwen3.UPSTREAM_RMS_NORM_FORWARD,
     qwen3._MLP: qwen3.UPSTREAM_MLP_FORWARD,
     qwen3._ATTENTION: qwen3.UPSTREAM_ATTENTION_FORWARD,
+    qwen3._ROTARY: qwen3.UPSTREAM_ROTARY_FORWARD,
+    qwen3._MODEL: qwen3.UPSTREAM_MODEL_FORWARD,
 }
 
 
 @pytest.fixture
 def stock(monkeypatch):
     monkeypatch.delenv("HALO_QWEN3_FUSED_OPS", raising=False)
+    monkeypatch.delenv("HALO_QWEN3_ROPE_LUT", raising=False)
     for owner, forward in _STOCK_FORWARDS.items():
         monkeypatch.setattr(owner, "forward", forward)
 
@@ -94,6 +97,41 @@ def test_classes_rebound_before_capture_are_refused(stock, monkeypatch):
     with pytest.raises(RuntimeError, match="another library's classes"):
         qwen3.apply_qwen3_patches()
     assert rebound.forward is not qwen3._rms_norm_forward
+
+
+def test_rope_lut_is_bit_exact_and_falls_back_out_of_range(stock, monkeypatch):
+    qwen3.apply_qwen3_patches()
+    model = _tiny_model().to(torch.bfloat16)
+    rotary = model.model.rotary_emb
+    x = torch.randn(1, 8, TINY_QWEN3_CONFIG["hidden_size"], dtype=torch.bfloat16)
+    in_range = torch.tensor([[0, 1, 2, 0, 1, 5, 10, 15]], dtype=torch.long)
+    cos_lut, sin_lut = rotary(x, in_range)
+    cos_ref, sin_ref = qwen3.UPSTREAM_ROTARY_FORWARD(rotary, x, in_range)
+    torch.testing.assert_close(cos_lut, cos_ref, rtol=0, atol=0)
+    torch.testing.assert_close(sin_lut, sin_ref, rtol=0, atol=0)
+    assert getattr(rotary, "_halo_rope_lut", None) is not None
+
+    # Out-of-range positions (both >= max_len and negative) fall back cleanly to upstream.
+    out_of_range = torch.tensor([[0, qwen3._rope_lut_max_len(rotary) + 5]], dtype=torch.long)
+    cos_oob, sin_oob = rotary(x[:, :2], out_of_range)
+    cos_oob_ref, sin_oob_ref = qwen3.UPSTREAM_ROTARY_FORWARD(rotary, x[:, :2], out_of_range)
+    torch.testing.assert_close(cos_oob, cos_oob_ref, rtol=0, atol=0)
+    torch.testing.assert_close(sin_oob, sin_oob_ref, rtol=0, atol=0)
+
+    monkeypatch.setenv("HALO_QWEN3_ROPE_LUT", "0")
+    cos_off, sin_off = rotary(x, in_range)
+    torch.testing.assert_close(cos_off, cos_ref, rtol=0, atol=0)
+    torch.testing.assert_close(sin_off, sin_ref, rtol=0, atol=0)
+
+
+def test_fa4_enters_fused_attention_only_without_softcap_refusal():
+    clean_cfg = Qwen3Config(**TINY_QWEN3_CONFIG)
+    softcap_cfg = Qwen3Config(**TINY_QWEN3_CONFIG)
+    softcap_cfg.attn_logit_softcapping = 50.0
+    assert qwen3._takes_fused_attention("flash_attention_4", clean_cfg) is True
+    assert qwen3._takes_fused_attention("flash_attention_4", softcap_cfg) is False
+    assert qwen3._takes_fused_attention("flash_attention_3", clean_cfg) is True
+    assert qwen3._takes_fused_attention("sdpa", clean_cfg) is False
 
 
 if __name__ == "__main__":

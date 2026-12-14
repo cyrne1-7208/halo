@@ -150,11 +150,15 @@ def default_offline_grpo_attn_implementation(
         and not pipeline_parallel
         and sinks_reset
         and env_flag("HALO_OFFLINE_GRPO_PACKED", True)
-        and preferred_flash_impl() == "flash_attention_3"
+        and (preferred := preferred_flash_impl()) in ("flash_attention_3", "flash_attention_4")
     ):
         if checkpoint_config is None:
             checkpoint_config = fetch_checkpoint_config(model_config, tag="offline_grpo_attn_default")
-        if declares_attention_backends(checkpoint_config) and declares_flash_attention(checkpoint_config):
+        if (
+            declares_attention_backends(checkpoint_config)
+            and declares_flash_attention(checkpoint_config)
+            and (preferred != "flash_attention_4" or fa4_varlen_refusal(checkpoint_config) is None)
+        ):
             return None
     return default_padded_attn_implementation(
         model_config,

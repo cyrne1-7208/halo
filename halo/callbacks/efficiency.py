@@ -2,7 +2,7 @@
 
 import logging
 import weakref
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import torch
@@ -306,14 +306,14 @@ class EfficiencyCallback(transformers.TrainerCallback):
         if self._is_warmup_step(state):
             return
         self._record_pending_steps()
-        logs.update(asdict(self.time))
-        logs.update(asdict(self.tps))
-        logs.update(asdict(self.data_wait))
-        logs.update(asdict(self.memory))
+        logs.update(vars(self.time))
+        logs.update(vars(self.tps))
+        logs.update(vars(self.data_wait))
+        logs.update(vars(self.memory))
         if self._report_mfu_diagnostics:
-            logs.update(asdict(self.mfu))
+            logs.update(vars(self.mfu))
             if self.flops_model is not None and self.flops_model.sparsity_factor < 1.0:
-                logs.update(asdict(self.smfu))
+                logs.update(vars(self.smfu))
 
     def bind_attention_work_source(self, source) -> AttentionLayout | None:
         """Take the trainer as the per-step supplier of measured attention work and hand it the layout to cost batches

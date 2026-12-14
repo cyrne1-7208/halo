@@ -169,14 +169,18 @@ def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
 
 
-def _fused_glu_mlp_class(original: type) -> type:
+def _fused_glu_mlp_class(original: type, *, round_activated: bool = False) -> type:
     """``original`` with the toolkit's fused GLU kernel, chosen by probing the instance's ``act_fn``; an activation the
     kernels do not compute falls back to the family's own forward."""
 
     class _FusedGluMLP(original):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            setattr(self, _GLU_MUL_ATTR, resolve_fused_glu_mul(getattr(self, "act_fn", None)))
+            setattr(
+                self,
+                _GLU_MUL_ATTR,
+                resolve_fused_glu_mul(getattr(self, "act_fn", None), round_activated=round_activated),
+            )
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if getattr(self, _GLU_MUL_ATTR) is None:
@@ -205,7 +209,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         for name in spec.glu_mlp:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "glu_mlp":
-                setattr(module, name, _fused_glu_mlp_class(original))
+                setattr(module, name, _fused_glu_mlp_class(original, round_activated=spec.glu_round_activated))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
@@ -254,7 +258,9 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             # bound a forward over it; re-binding puts the toolkit's patch last.
             if getattr(type(module), _PATCHED_MARKER, None) == "glu_mlp" and "forward" not in module.__dict__:
                 continue
-            fused_mul = getattr(module, _GLU_MUL_ATTR, None) or resolve_fused_glu_mul(getattr(module, "act_fn", None))
+            fused_mul = getattr(module, _GLU_MUL_ATTR, None) or resolve_fused_glu_mul(
+                getattr(module, "act_fn", None), round_activated=spec.glu_round_activated
+            )
             if fused_mul is not None:
                 setattr(module, _GLU_MUL_ATTR, fused_mul)
                 _bind_forward(module, _fused_glu_forward)

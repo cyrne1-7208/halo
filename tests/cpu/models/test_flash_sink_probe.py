@@ -197,13 +197,16 @@ def test_every_rank_reaches_the_fence_whatever_it_resolved(monkeypatch, warmed, 
 
 
 def test_a_single_process_run_does_not_fence(monkeypatch, warmed):
-    """world==1 is the one verdict every rank shares, so it may skip the fence."""
+    """world==1 skips the distributed fence while still running the rank-local warm-ups at load time."""
     fences = _recorded_fences(monkeypatch)
     monkeypatch.setattr(warmup_mod, "get_global_world_size", lambda: 1)
+    monkeypatch.setattr(
+        warmup_mod, "warm_fa4_kernels", lambda model, *, dtype: warm_fa4_kernels(model, dtype=dtype, device="cpu")
+    )
 
     warm_attention_kernels(_fa4_model(), dtype=torch.bfloat16)
 
-    assert fences == [] and warmed.calls == []
+    assert fences == [] and len(warmed.calls) > 0
 
 
 if __name__ == "__main__":

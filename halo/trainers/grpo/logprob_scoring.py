@@ -12,6 +12,8 @@ from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
@@ -71,10 +73,126 @@ class CompletionTerm:
     per_token: list[torch.Tensor] = field(default_factory=list)
 
 
+_ROW_SPANS_BLOCK_W = 1024
+
+
+@triton.jit
+def _row_spans_split_kernel(
+    prompt_ptr,
+    comp_ptr,
+    out_ptr,
+    prompt_width,
+    comp_width,
+    stride_p_row,
+    stride_p_col,
+    stride_c_row,
+    stride_c_col,
+    BLOCK_W: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    total_w = tl.full((), prompt_width + comp_width, tl.int64)
+    zero = tl.zeros((), dtype=tl.int64)
+    lo = total_w
+    hi = zero
+    count = zero
+    comp_count = zero
+
+    offs = tl.arange(0, BLOCK_W).to(tl.int64)
+    p_base = prompt_ptr + row * stride_p_row
+    for col0 in range(0, prompt_width, BLOCK_W):
+        cols = col0 + offs
+        in_bounds = cols < prompt_width
+        val = tl.load(p_base + cols * stride_p_col, mask=in_bounds, other=0)
+        real = in_bounds & (val != 0)
+        count += tl.sum(real.to(tl.int64), axis=0)
+        lo = tl.minimum(lo, tl.min(tl.where(real, cols, total_w), axis=0))
+        hi = tl.maximum(hi, tl.max(tl.where(real, cols + 1, zero), axis=0))
+
+    c_base = comp_ptr + row * stride_c_row
+    for col0 in range(0, comp_width, BLOCK_W):
+        cols = col0 + offs
+        in_bounds = cols < comp_width
+        val = tl.load(c_base + cols * stride_c_col, mask=in_bounds, other=0)
+        real = in_bounds & (val != 0)
+        c_sum = tl.sum(real.to(tl.int64), axis=0)
+        count += c_sum
+        comp_count += c_sum
+        g_cols = prompt_width + cols
+        lo = tl.minimum(lo, tl.min(tl.where(real, g_cols, total_w), axis=0))
+        hi = tl.maximum(hi, tl.max(tl.where(real, g_cols + 1, zero), axis=0))
+
+    span = hi - lo
+    malformed = count != span
+    thin = span < 2
+    widen_left = thin & (lo > 0)
+    out_lo = tl.where(widen_left, lo - 1, lo)
+    out_hi = tl.where(thin & (~widen_left), hi + 1, hi)
+    out_base = out_ptr + row * 4
+    tl.store(out_base + 0, out_lo)
+    tl.store(out_base + 1, out_hi)
+    tl.store(out_base + 2, comp_count)
+    tl.store(out_base + 3, malformed.to(tl.int64))
+
+
+class _PinnedSpanStaging:
+    """Reusable pinned host buffer for copying ``[B, 4]`` int64 row spans off CUDA without per-step host allocs."""
+
+    def __init__(self) -> None:
+        self._buf: torch.Tensor | None = None
+
+    def copy_from(self, spans_dev: torch.Tensor) -> torch.Tensor:
+        if not spans_dev.is_cuda:
+            return spans_dev.cpu()
+        rows = spans_dev.size(0)
+        if self._buf is None or self._buf.size(0) < rows:
+            self._buf = torch.empty((max(rows, 16), 4), dtype=torch.int64, pin_memory=True)
+        dst = self._buf[:rows]
+        dst.copy_(spans_dev)
+        return dst
+
+
+_span_staging = _PinnedSpanStaging()
+
+
+def _triton_row_spans(
+    prompt_mask: torch.Tensor, comp_mask: torch.Tensor, prompt_width: int, comp_width: int
+) -> torch.Tensor:
+    rows = prompt_mask.size(0)
+    out = torch.empty((rows, 4), dtype=torch.int64, device=prompt_mask.device)
+    if rows == 0:
+        return out
+    p = prompt_mask.detach()
+    c = comp_mask.detach()
+    if p.dtype == torch.bool:
+        p = p.view(torch.uint8)
+    if c.dtype == torch.bool:
+        c = c.view(torch.uint8)
+    _row_spans_split_kernel[(rows,)](
+        p,
+        c,
+        out,
+        prompt_width,
+        comp_width,
+        p.stride(0),
+        p.stride(1),
+        c.stride(0),
+        c.stride(1),
+        BLOCK_W=_ROW_SPANS_BLOCK_W,
+    )
+    return out
+
+
 def row_spans_on_device(attention_mask: torch.Tensor, completion_width: int = 0) -> torch.Tensor:
     """``[rows, 4]`` int64 on the mask's device, no host sync, with the columns of :class:`RowSpan`: each row's
     real-token span (a 1-token span is widened by a neighbour so the next-token shift leaves a position), its count in
     the mask's last ``completion_width`` columns, and whether it is malformed (no real token, or a hole in them)."""
+    if attention_mask.is_cuda:
+        width = attention_mask.size(1)
+        c_w = min(max(int(completion_width), 0), width)
+        p_w = width - c_w
+        p = attention_mask[:, :p_w] if p_w > 0 else attention_mask
+        c = attention_mask[:, p_w:] if c_w > 0 else attention_mask
+        return _triton_row_spans(p, c, p_w, c_w)
     real = attention_mask.detach().bool()
     width = real.size(1)
     columns = torch.arange(width, device=real.device)
@@ -93,6 +211,17 @@ def row_spans_on_device(attention_mask: torch.Tensor, completion_width: int = 0)
         ],
         dim=1,
     )
+
+
+def row_spans_from_masks(prompt_mask: torch.Tensor, completion_mask: torch.Tensor) -> torch.Tensor:
+    """``[rows, 4]`` int64 row spans computed directly from ``(prompt_mask, completion_mask)`` without concatenating."""
+    if prompt_mask.is_cuda and completion_mask.is_cuda:
+        p_w = prompt_mask.size(1)
+        c_w = completion_mask.size(1)
+        p = prompt_mask if p_w > 0 else completion_mask
+        c = completion_mask if c_w > 0 else prompt_mask
+        return _triton_row_spans(p, c, p_w, c_w)
+    return row_spans_on_device(torch.cat([prompt_mask, completion_mask], dim=1), completion_mask.size(1))
 
 
 def validate_row_spans(spans: torch.Tensor) -> None:
@@ -120,7 +249,16 @@ def dense_row_spans(
     """Real-token span ``[lo, hi)`` per row and each row's count in the mask's last ``completion_width`` columns."""
     # One D2H for the whole mask: a per-row read serializes CPU and GPU on every row, which defeats
     # CPU launch-ahead on a path that runs repeatedly per gradient microbatch.
-    table = row_spans_on_device(attention_mask, completion_width).cpu()
+    table = _span_staging.copy_from(row_spans_on_device(attention_mask, completion_width))
+    validate_row_spans(table)
+    return host_row_spans(table)
+
+
+def dense_row_spans_from_masks(
+    prompt_mask: torch.Tensor, completion_mask: torch.Tensor
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Real-token spans directly from ``(prompt_mask, completion_mask)`` through a single kernel + pinned D2H."""
+    table = _span_staging.copy_from(row_spans_from_masks(prompt_mask, completion_mask))
     validate_row_spans(table)
     return host_row_spans(table)
 
@@ -214,6 +352,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by :meth:`_scoring_with_candidates`: the ``[rows, completion_width, K]`` candidate ids the next scoring call
     # also scores, so its log-probs come back ``[rows, completion_width, 1 + K]`` with the sampled token first.
     _armed_candidate_ids: torch.Tensor | None = None
+    # Set by :meth:`_scoring_flat_packed`: return flat ``[total_scored]`` packed log-probs directly without padding.
+    _return_flat_packed_logps: bool = False
+    _last_packed_logps_layout: tuple[list[int], list[int]] | None = None
 
     @contextmanager
     def _scoring_with_completion_term(self, term: CompletionTerm) -> Iterator[None]:
@@ -298,6 +439,18 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             yield
         finally:
             self._given_row_spans = None
+
+    @contextmanager
+    def _scoring_flat_packed(self) -> Iterator[None]:
+        """The block's packed scoring calls return flat ``[total_scored]`` log-probs and record ``(widths, n_comps)``
+        in ``_last_packed_logps_layout`` instead of scattering into a padded ``[B, max_C]`` window."""
+        prev = self._return_flat_packed_logps
+        self._return_flat_packed_logps = True
+        self._last_packed_logps_layout = None
+        try:
+            yield
+        finally:
+            self._return_flat_packed_logps = prev
 
     @contextmanager
     def _scoring_with_candidates(self, candidate_ids: torch.Tensor) -> Iterator[None]:
@@ -432,8 +585,14 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
-        targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
+        if len(widths) == 1:
+            targets = completion_ids[0, : widths[0]]
+        else:
+            targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
         logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        if self._return_flat_packed_logps:
+            self._last_packed_logps_layout = (widths, n_comps)
+            return logps, entropies if compute_entropy else None
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
@@ -474,6 +633,8 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             use_cache=False,
             **rows.kwargs,
         ).last_hidden_state
+        if rows.hidden_slice is not None:
+            return hidden[0, rows.hidden_slice]
         return hidden[0, rows.hidden_index]
 
     def _row_spans_for(self, attention_mask, logits_to_keep) -> tuple[list[tuple[int, int]], list[int]]:

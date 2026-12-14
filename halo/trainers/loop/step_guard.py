@@ -35,6 +35,8 @@ class NonFiniteStepGuardMixin:
     # (step, optimizer) of the step an optimizer took under a device flag the host has not read yet.
     _unread_verdict: tuple[int, DeviceStepSkipMixin] | None = None
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
+    # Pre-allocated buffer reused across steps to avoid allocating a fresh clone on every step.
+    _tr_loss_before_step: torch.Tensor | None = None
     _verdict_norm: torch.Tensor | None = None
     _verdict_copied: torch.cuda.Event | None = None
     _nonfinite_streak = 0
@@ -97,6 +99,11 @@ class NonFiniteStepGuardMixin:
         if not self._skip_next_optimizer_step:
             return False
         self._skip_next_optimizer_step = False
+        if hasattr(optimizer, "clear_deferred_grad_scale"):
+            optimizer.clear_deferred_grad_scale()
+        arena = getattr(self.accelerator.unwrap_model(self.model), "_halo_grad_arena", None)
+        if arena is not None:
+            arena.zero_step_scratch(zero_linear=True)
         optimizer.zero_grad(set_to_none=True)
         self._tr_loss.copy_(self._tr_loss_before_step)
         return True
@@ -139,7 +146,12 @@ class NonFiniteStepGuardMixin:
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
-        optimizer.settle_step(skipped=not math.isfinite(norm))
+        skipped = not math.isfinite(norm)
+        if skipped:
+            arena = getattr(self.accelerator.unwrap_model(self.model), "_halo_grad_arena", None)
+            if arena is not None:
+                arena.zero_step_scratch(zero_linear=True)
+        optimizer.settle_step(skipped=skipped)
         self._record_verdict(step, norm)
 
     def _record_verdict(self, step: int, norm: float) -> bool:
@@ -199,7 +211,16 @@ class NonFiniteStepGuardMixin:
         """Fetched ahead of the step's micro-batches, so the loss accumulator here is the value a skip restores. Every
         trainer's train loop draws its window here, so the fetches are timed for the data-wait metric through
         ``TokenMetricsMixin.time_batch_fetches``, which the host class must also carry."""
-        self._tr_loss_before_step = self._tr_loss.clone()
+        before = self._tr_loss_before_step
+        if (
+            before is None
+            or before.shape != self._tr_loss.shape
+            or before.device != self._tr_loss.device
+            or before.dtype != self._tr_loss.dtype
+        ):
+            self._tr_loss_before_step = self._tr_loss.clone()
+        else:
+            before.copy_(self._tr_loss)
         return super().get_batch_samples(self.time_batch_fetches(epoch_iterator), *args, **kwargs)
 
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
