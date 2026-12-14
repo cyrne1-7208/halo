@@ -335,10 +335,10 @@ def test_a_family_that_reads_the_row_index_is_still_refused(monkeypatch):
 def test_packed_position_ids_give_each_document_the_query_scale_it_has_alone():
     beta, window = 0.1, 8
     lengths = (11, 13)
-    per_document = [torch.arange(length) for length in lengths]
-    alone = torch.cat([get_llama_4_attn_scale(pos, beta, window) for pos in per_document])
-    packed = get_llama_4_attn_scale(torch.cat(per_document), beta, window)
+    per_document = [torch.arange(length)[None] for length in lengths]
+    alone = torch.cat([get_llama_4_attn_scale(pos, beta, window) for pos in per_document], dim=2)
+    packed = get_llama_4_attn_scale(torch.cat(per_document, dim=1), beta, window)
     assert torch.equal(packed, alone)
-    assert not torch.equal(packed, get_llama_4_attn_scale(torch.arange(sum(lengths)), beta, window)), (
+    assert not torch.equal(packed, get_llama_4_attn_scale(torch.arange(sum(lengths))[None], beta, window)), (
         "the scale must move across the window, or the check proves nothing"
     )
