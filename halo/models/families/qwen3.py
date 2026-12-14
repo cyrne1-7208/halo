@@ -534,20 +534,20 @@ def attach_qwen3_grad_arena(
         proj._halo_layer_idx = li
         proj._halo_slot_idx = arena.slot_for(proj.weight)
 
-    for mlp, li, w_gu in mlp_records:
-        gate_slot = arena.slot_for(mlp.gate_proj.weight)
-        up_slot = arena.slot_for(mlp.up_proj.weight)
+    for module, li, w_gu in mlp_records:
+        gate_slot = arena.slot_for(module.gate_proj.weight)
+        up_slot = arena.slot_for(module.up_proj.weight)
         gate_start = arena.linear_slices[gate_slot][0]
         up_end = arena.linear_slices[up_slot][1]
         grad_buf_gu = arena.linear_arena[gate_start:up_end].view_as(w_gu)
-        mlp._halo_w_gu = w_gu
-        mlp._halo_grad_arena = arena
-        mlp._halo_grad_buf_gu = grad_buf_gu
-        mlp._halo_grad_buf_down = arena.grad_buf_for(mlp.down_proj.weight)
-        mlp._halo_layer_idx = li
-        mlp._halo_slot_gu = gate_slot
-        mlp._halo_slot_down = arena.slot_for(mlp.down_proj.weight)
-        mlp.forward = types.MethodType(_mlp_forward, mlp)
+        module._halo_w_gu = w_gu
+        module._halo_grad_arena = arena
+        module._halo_grad_buf_gu = grad_buf_gu
+        module._halo_grad_buf_down = arena.grad_buf_for(module.down_proj.weight)
+        module._halo_layer_idx = li
+        module._halo_slot_gu = gate_slot
+        module._halo_slot_down = arena.slot_for(module.down_proj.weight)
+        module.forward = types.MethodType(_mlp_forward, module)
 
     model._halo_grad_arena = arena
     backbone._halo_grad_arena = arena
