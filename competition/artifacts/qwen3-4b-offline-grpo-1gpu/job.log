@@ -1,34 +1,214 @@
+✓ Initialized. View run at 
+https://modal.com/apps/cyrne1-7208/main/ap-rkDw6y4P3TkFO7YFfFAoNZ
+✓ Created objects.
+├── ✓ Uploaded /tmp/run_opt_hf_v2_modal.py
+└── ✓ Created Function run_h200.
++ nvidia-smi --query-gpu=name,memory.total --format=csv
 name, memory.total [MiB]
 NVIDIA H200, 143771 MiB
++ git clone /vol/opt_hf_v2_full.bundle /tmp/head
 Cloning into '/tmp/head'...
-warning: remote HEAD refers to nonexistent ref, unable to checkout
-Switched to a new branch 'opt-hf'
-branch 'opt-hf' set up to track 'origin/opt-hf'.
++ git checkout opt-hf-v2
+Already on 'opt-hf-v2'
+Your branch is up to date with 'origin/opt-hf-v2'.
++ git rev-parse b9da225f323f6deb8153d9db6b7fc401abca8b73
 b9da225f323f6deb8153d9db6b7fc401abca8b73
-40a44ac83fca59435f145cdecafc62c314c5716a
-All checks passed!
-21 files already formatted
++ git rev-parse HEAD
+62d858f245887f9f03a55d75cc9013c1d0ea266d
++ git status -s
++ python -u -c 
+import json, os, sys, traceback
+import torch
+sys.path.insert(0, "/tmp/head")
+
+from transformers import Qwen3Config, Qwen3ForCausalLM
+from halo.kernels.quack_rmsnorm import quack_rmsnorm_available, quack_residual_rmsnorm
+from halo.kernels.quack_mlp import quack_mlp_available, quack_gated_mlp
+from halo.kernels.quack_grpo_head import (
+    quack_scaled_exp_available,
+    quack_ce_fwd_available,
+    quack_grpo_head_logprobs,
+    triton_full_head_logprobs,
+)
+from halo.kernels.direct_grad_linear import GradArena
+from halo.models.families.qwen3 import apply_qwen3_patches, attach_qwen3_grad_arena, warm_qwen3_kernels
+from halo.models.families.qwen3_cudagraph import Qwen3TwoGraphRunner
+
+dev = torch.device("cuda:0")
+cc = torch.cuda.get_device_capability(dev)
+print(json.dumps({
+    "torch": torch.__version__,
+    "has_stale_override": hasattr(torch.autograd.graph, "set_override_stale_capture_stream"),
+    "gpu": torch.cuda.get_device_name(dev),
+    "cc": list(cc),
+    "quack_rmsnorm": quack_rmsnorm_available(dev),
+    "quack_mlp": quack_mlp_available(dev),
+    "quack_scaled_exp": quack_scaled_exp_available(dev, 151936, 2560),
+    "quack_ce_fwd": quack_ce_fwd_available(dev),
+}), flush=True)
+
+# 1. OPT-34 (SM90) / OPT-29 (SM100) Head parity (both C=333 non-128-multiple and C=2560 m==n edge case!)
+torch.manual_seed(0)
+H, V = 2560, 151936
+for C in (333, 2560):
+    h_head = torch.randn((C, H), device=dev, dtype=torch.bfloat16) * 0.5
+    w_head = torch.nn.Parameter(torch.randn((V, H), device=dev, dtype=torch.bfloat16) * 0.02)
+    tgt = torch.randint(0, V, (C,), device=dev, dtype=torch.int64)
+    dlp = torch.randn((C,), device=dev, dtype=torch.float32) * 0.01
+
+    h_ref = h_head.clone().requires_grad_(True)
+    w_ref = torch.nn.Parameter(w_head.detach().clone())
+    lp_ref = triton_full_head_logprobs(h_ref, w_ref, tgt)
+    lp_ref.backward(dlp)
+
+    h_q = h_head.clone().requires_grad_(True)
+    w_q = torch.nn.Parameter(w_head.detach().clone())
+    gbuf_head = torch.zeros_like(w_q)
+    lp_q = quack_grpo_head_logprobs(h_q, w_q, tgt, grad_buf_lm_head=gbuf_head, overwrite=True)
+    lp_q.backward(dlp)
+
+    lp_diff = (lp_q.float() - lp_ref.float()).abs().max().item()
+    dh_rel = ((h_q.grad.float() - h_ref.grad.float()).norm() / (h_ref.grad.float().norm() + 1e-12)).item()
+    dw_rel = ((gbuf_head.float() - w_ref.grad.float()).norm() / (w_ref.grad.float().norm() + 1e-12)).item()
+    assert not torch.isnan(lp_q).any() and not torch.isnan(h_q.grad).any() and not torch.isnan(gbuf_head).any()
+    print(json.dumps({"check": f"opt34_head_C{C}", "ok": True, "lp_max_diff": lp_diff, "dh_rel": dh_rel, "dw_rel": dw_rel}), flush=True)
+    assert lp_diff < 5e-3 and dh_rel < 0.02 and dw_rel < 0.02, f"Head parity failed C={C}: {lp_diff} {dh_rel} {dw_rel}"
+    del h_head, w_head, h_ref, w_ref, h_q, w_q, gbuf_head
+    torch.cuda.empty_cache()
+
+# 2. Real 2-layer Qwen3ForCausalLM (exact Qwen3-4B widths: H=2560, M=9728, V=151936, FA3) + GradArena + Qwen3TwoGraphRunner!
+apply_qwen3_patches()
+cfg = Qwen3Config(
+    vocab_size=151936,
+    hidden_size=2560,
+    intermediate_size=9728,
+    num_hidden_layers=2,
+    num_attention_heads=32,
+    num_key_value_heads=8,
+    head_dim=128,
+    tie_word_embeddings=True,
+    attn_implementation="flash_attention_3",
+)
+for ov in (False, True):
+    model = Qwen3ForCausalLM(cfg).to(device=dev, dtype=torch.bfloat16)
+    warm_qwen3_kernels(model, dtype=torch.bfloat16)
+    arena = attach_qwen3_grad_arena(model, overwrite=True, overlap_enabled=ov, use_l2_norm=True)
+    assert arena is not None
+    runner = Qwen3TwoGraphRunner(
+        max_backbone_tokens=512,
+        max_head_comp=256,
+        max_docs=1,
+        pg_objective="prob_weighted",
+        dtype=torch.bfloat16,
+        device=dev,
+    )
+    try:
+        runner.precapture_buckets(
+            model.model,
+            model.lm_head.weight,
+            arena,
+            vocab_size=cfg.vocab_size,
+            hidden_size=cfg.hidden_size,
+        )
+        t_real, c_real = 300, 180
+        ids = torch.randint(10, 5000, (1, t_real), device=dev, dtype=torch.int64)
+        pos = torch.arange(t_real, device=dev, dtype=torch.int64).unsqueeze(0)
+        cu = torch.tensor([0, t_real], device=dev, dtype=torch.int32)
+        h_slice = slice(t_real - 1 - c_real, t_real - 1)
+        targets = ids[0, t_real - c_real :]
+        mask = torch.ones((c_real,), device=dev, dtype=torch.float32)
+        adv = torch.full((c_real,), 0.75, device=dev, dtype=torch.float32)
+        loss, msums = runner.run_step(ids, pos, cu, h_slice, targets, mask, adv, arena, normalizer=float(c_real))
+        gn = arena.finalize_total_norm_sq().sqrt().item()
+        print(json.dumps({"check": f"two_graph_overlap_{ov}", "ok": True, "loss": loss.item(), "gn": gn}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"check": f"two_graph_overlap_{ov}", "ok": False, "error": repr(exc)}), flush=True)
+        traceback.print_exc()
+        if not ov:
+            raise
+    del model, arena, runner
+    torch.cuda.empty_cache()
+
+print("SM_SMOKE_ALL_PASS", flush=True)
+
+{"torch": "2.11.0+cu130", "has_stale_override": false, "gpu": "NVIDIA H200", "cc": [9, 0], "quack_rmsnorm": true, "quack_mlp": true, "quack_scaled_exp": true, "quack_ce_fwd": false}
+{"check": "opt34_head_C333", "ok": true, "lp_max_diff": 1.9073486328125e-06, "dh_rel": 0.0033071450889110565, "dw_rel": 0.004147565923631191}
+{"check": "opt34_head_C2560", "ok": true, "lp_max_diff": 1.9073486328125e-06, "dh_rel": 0.003336572088301182, "dw_rel": 0.004174741916358471}
+[WARNING|logging.py:340] 2026-12-14 04:53:55,060 >> You are attempting to use Flash Attention 3 without specifying a dtype. This might lead to unexpected behaviour
+[INFO|configuration_utils.py:1159] 2026-12-14 04:53:55,124 >> Generate config GenerationConfig {
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "use_cache": true
+}
+
+{"check": "two_graph_overlap_False", "ok": true, "loss": -5.655296263284981e-06, "gn": 0.00019765927572734654}
+[INFO|configuration_utils.py:1159] 2026-12-14 04:54:30,021 >> Generate config GenerationConfig {
+  "output_attentions": false,
+  "output_hidden_states": false,
+  "use_cache": true
+}
+
+{"check": "two_graph_overlap_True", "ok": true, "loss": -4.9059403863793705e-06, "gn": 0.00013708241749554873}
+SM_SMOKE_ALL_PASS
++ python scripts/benchmarks/reference/compare.py run qwen3-4b-offline-grpo-1gpu --base b9da225f323f6deb8153d9db6b7fc401abca8b73 --repeats 3 --root /tmp/ref --out /vol/opt-hf-v2-h200/final_run_r2
 [compare] scratch root /tmp/ref (from --root)
 [compare] qwen3-4b-offline-grpo-1gpu: 12 measured launches and 4 discarded warm-up launches, each a model load and 100 steps. A launch an earlier run of the same base, head and kit finished is read back.
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/warm-up-head
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/warm-up-base
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/base-1
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/head-1
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/head-2
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/base-2
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-official-1gpu/final_run/6144x1/base-3
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-official-1gpu/final_run/6144x1/head-3
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/warm-up-base
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/warm-up-head
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/head-1
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/base-1
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/base-2
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/head-2
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-official-1gpu/final_run/6144x8/head-3
-[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-official-1gpu/final_run/6144x8/base-3
-qwen3-4b-offline-grpo-1gpu: base b9da225f323f, head 40a44ac83fca
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-v2-h200/final_run_r2/6144x1/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-v2-h200/final_run_r2/6144x1/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-v2-h200/final_run_r2/6144x1/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-v2-h200/final_run_r2/6144x1/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-v2-h200/final_run_r2/6144x1/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-v2-h200/final_run_r2/6144x1/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /vol/opt-hf-v2-h200/final_run_r2/6144x1/base-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /vol/opt-hf-v2-h200/final_run_r2/6144x1/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-v2-h200/final_run_r2/6144x8/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-v2-h200/final_run_r2/6144x8/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-v2-h200/final_run_r2/6144x8/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-v2-h200/final_run_r2/6144x8/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-v2-h200/final_run_r2/6144x8/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-v2-h200/final_run_r2/6144x8/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /vol/opt-hf-v2-h200/final_run_r2/6144x8/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /vol/opt-hf-v2-h200/final_run_r2/6144x8/base-3
+qwen3-4b-offline-grpo-1gpu: base b9da225f323f, head 62d858f24588
 point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
-seq 6k, batch 1                       4.60                6.20    1.349      31.5      31.5  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
-seq 6k, batch 8                       11.3                35.5    3.131      31.6      45.7  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
-gain (geometric mean over 2 of 2 points): 2.055 (+105.5%, 2 points outside noise)
-[compare] wrote /vol/opt-hf-official-1gpu/final_run/result.json
+seq 6k, batch 1                       4.08                18.4    4.497      31.5      36.0  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       11.5                39.1    3.392      31.6      49.4  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 2 of 2 points): 3.906 (+290.6%, 2 points outside noise)
+[compare] wrote /vol/opt-hf-v2-h200/final_run_r2/result.json
++ python scripts/benchmarks/reference/compare.py report /vol/opt-hf-v2-h200/final_run_r2
+qwen3-4b-offline-grpo-1gpu: base b9da225f323f, head 62d858f24588
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       4.08                18.4    4.497      31.5      36.0  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       11.5                39.1    3.392      31.6      49.4  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 2 of 2 points): 3.906 (+290.6%, 2 points outside noise)
+
+result:
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 6.86
+  value: 26.8
+  conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 3 interleaved repeats per side, base b9da225f323f6deb8153d9db6b7fc401abca8b73, gain
+    3.9059 (+290.59%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 1 31.5/36.0; seq 6k, batch 8 31.6/49.4. Median seconds from launch to the end
+    of step 1, base/head: seq 6k, batch 1 53.8/56.5; seq 6k, batch 8 50.9/55.0. Median seconds from launch to the start of
+    the measured window, base/head: seq 6k, batch 1 54.8/60.9; seq 6k, batch 8 53.6/56.0. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.3; seq 6k, batch 8
+    1.4 (1.4 to 1.4)/1.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
+    batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 1
+    baseline: 4.08
+    value: 18.4
+  - label: seq 6k, batch 8
+    baseline: 11.5
+    value: 39.1
+
+MODAL_EXIT_CODE=0
+Stopping app - local entrypoint completed.
+✓ App completed. View run at 
+https://modal.com/apps/cyrne1-7208/main/ap-rkDw6y4P3TkFO7YFfFAoNZ

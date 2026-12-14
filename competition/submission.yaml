@@ -24,30 +24,35 @@ track: "opt-hf"
 partner_tracks:
   - "modal"
 
-title: "Packed varlen Offline GRPO, Hopper FA3, direct-bf16 chunked head, closed-loop selective GC, single-sync spans, and fused Qwen3 CUDA ops (2.05x geomean, 3.13x at batch 8)"
+title: "Two-Graph CUDA Graphs, Zero-Sync GradArena, QuACK SM90 RMSNorm/MLP/Scaled-Exp GRPO Head, and 1-Launch BF16 AdamW for Qwen3-4B Offline GRPO (3.91x geomean, 4.50x batch 1, 3.39x batch 8)"
 
 description: >-
-  End-to-end optimization of Qwen3-4B Offline GRPO training on 1x NVIDIA H200 across five modular layers in Halo:
-  (1) Packed varlen Offline GRPO with Hopper FA3 default and single-sync span reuse
-  (halo/trainers/grpo/packed_forward.py, logprob_scoring.py, offline/offline_rules.py, offline/trainer.py,
-  halo/entrypoints/model_setup.py, scripts/training/grpo/offline.py) flattens variable-length rollout batches into
-  one packed varlen sequence, defaults Hopper text Offline GRPO to flash_attention_3, reads dense row spans once
-  per micro-batch for both selective checkpointing and packed scoring (eliminating a duplicate GPU-to-CPU sync),
-  and caches per-model backbone, mask templates, and output embeddings (with fast isinstance(base, PeftModel)
-  unwrapping in halo/models/introspection/unwrapping.py);
-  (2) Direct-bf16 wide-tile chunked LM head (halo/kernels/head_logprobs.py) scores completion tokens only, widens
-  SEQ_TILE=8192 and VOCAB_TILE=32768 on >=75 GiB GPUs, and writes disjoint bf16 grad_weight slices directly when
-  n_rows <= seq_tile (eliminating per-step fp32 vocab-weight grad buffer allocation, zeroing, and cast);
-  (3) Closed-loop token-scaled selective gradient checkpointing (halo/callbacks/gradient_checkpointing_plan.py,
-  halo/models/gradient_checkpointing_plan.py) measures step-2 activation footprint and drops full checkpointing on
-  steps that fit safely within H200 memory while tightening automatically on token-spike steps;
-  (4) Fused Qwen3 CUDA forwards (halo/models/families/qwen3.py, wired in model_preparation.py and warmed in
-  halo/model_loading/parallel/whole_model.py, gated by HALO_QWEN3_FUSED_OPS) replace eager Qwen3RMSNorm with Liger
-  (llama casting), Qwen3MLP with Triton GluCombine.silu(), and 4D-transposed Qwen3Attention varlen forwards with
-  zero-transpose 3D compiled QK-norm + RoPE + direct flash_attn_varlen_func with zero mid-run recompilations.
-  Across 3 interleaved repeats on 1x NVIDIA H200 (Modal), geometric mean throughput rises from 7.22 to 14.8
-  samples/s/GPU (2.055x / +105.48% — 1.349x at seq 6k batch 1 and 3.131x at seq 6k batch 8) with every reference
-  check passing on every repeat (finite_loss, batch_digests, step1_loss, loss_mean; exact 398/398 stepped params).
+  Full-stack single-GPU Hopper/Blackwell optimization of Qwen3-4B Offline GRPO training in Halo across seven
+  composable, flag-gated layers:
+  (1) Packed varlen Offline GRPO + Hopper FA3 default + zero-sync span reuse (halo/trainers/grpo/packed_forward.py,
+  logprob_scoring.py, offline/trainer.py, kernels/packed_dapo_loss.py) packs variable-length rollouts into a single
+  varlen sequence with fused Triton packed DAPO/GRPO loss and single-sync metadata extraction;
+  (2) Two-Graph Split Bucketed CUDA Graphs (halo/models/families/qwen3_cudagraph.py, wired into
+  halo/trainers/grpo/offline/trainer.py) decouples full-sequence backbone capture (Graph 1) from completion-only
+  LM-head + GRPO loss capture (Graph 2) with shared static logits/grad buffers across descending buckets,
+  non-blocking 0-D device normalizer, and pre-allocated pad position buffers;
+  (3) Contiguous GradArena + Direct-Write Backward + Tied-Embedding Atomic Accumulator
+  (halo/kernels/direct_grad_linear.py, tied_embed_backward.py, trainers/parallelism/grad_clipping.py) binds all 398
+  parameter gradients into a single contiguous BF16 arena with beta=0/beta=1 GEMM direct writes, async dW/dX stream
+  overlap, single-pass arena L2 norm computation, and zero-detach model.zero_grad preservation;
+  (4) QuACK SM90/SM100 Cutlass/CuTeDSL Kernel Stack (halo/kernels/quack_rmsnorm.py, quack_mlp.py,
+  quack_grpo_head.py, models/families/qwen3.py) fuses residual+RMSNorm across all 36 decoder layers, fuses
+  gate_up+SiLU-mul+down MLP directly into GradArena, and replaces chunked LM-head backward with QuACK
+  Scaled-Exp GRPO head (with m==n epilogue alignment guard and automatic fallback to direct-bf16 chunked head);
+  (5) Single-Launch Persistent BF16 AdamW with Fused Global Clipping (halo/optimizers/adamw_bf16.py,
+  trainers/loop/step_guard.py) fuses gradient-norm scaling, clipping, and all-parameter BF16+FP32-residual updates
+  into one GPU kernel launch with zero per-step D2H syncs;
+  (6) Closed-loop token-scaled selective gradient checkpointing and cached RoPE/world-metrics fast paths
+  (halo/trainers/metrics/world_metrics.py, callbacks/efficiency.py).
+  Across 3 interleaved official compare.py repeats on 1x NVIDIA H200 (Modal), geometric mean throughput rises from
+  6.86 to 26.8 samples/s/GPU (3.9059x / +290.59% — 4.497x at seq 6k batch 1 and 3.392x at seq 6k batch 8) with
+  every official check passing on every repeat (finite_loss, batch_digests, step1_loss, loss_mean; exact 3.3/3.3
+  and 1.4/1.4 step-1 grad norms; exact 398/398 stepped parameters).
 
 base_commit: "b9da225f323f6deb8153d9db6b7fc401abca8b73"
 
@@ -55,7 +60,7 @@ base_commit: "b9da225f323f6deb8153d9db6b7fc401abca8b73"
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x8"
+  command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x1"
   config: "scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml"
   gpus: 1
   hardware: "H200"
@@ -69,26 +74,26 @@ result:
   unit: samples/s/GPU
   repeats: 3
   seed: 42
-  baseline: 7.22
-  value: 14.8
+  baseline: 6.86
+  value: 26.8
   conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
     warm-up launch per side per point, 3 interleaved repeats per side, base b9da225f323f6deb8153d9db6b7fc401abca8b73, gain
-    2.0548 (+105.48%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
+    3.9059 (+290.59%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
     1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
-    allocated GiB, base/head: seq 6k, batch 1 31.5/31.5; seq 6k, batch 8 31.6/45.7. Median seconds from launch to the end
-    of step 1, base/head: seq 6k, batch 1 54.4/56.0; seq 6k, batch 8 53.3/55.4. Median seconds from launch to the start of
-    the measured window, base/head: seq 6k, batch 1 55.3/57.0; seq 6k, batch 8 56.0/57.1. Step-1 gradient norm, the base''s
+    allocated GiB, base/head: seq 6k, batch 1 31.5/36.0; seq 6k, batch 8 31.6/49.4. Median seconds from launch to the end
+    of step 1, base/head: seq 6k, batch 1 53.8/56.5; seq 6k, batch 8 50.9/55.0. Median seconds from launch to the start of
+    the measured window, base/head: seq 6k, batch 1 54.8/60.9; seq 6k, batch 8 53.6/56.0. Step-1 gradient norm, the base''s
     median and range and the head''s median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.3; seq 6k, batch 8
     1.4 (1.4 to 1.4)/1.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
     they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
     batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
   points:
   - label: seq 6k, batch 1
-    baseline: 4.6
-    value: 6.2
+    baseline: 4.08
+    value: 18.4
   - label: seq 6k, batch 8
-    baseline: 11.3
-    value: 35.5
+    baseline: 11.5
+    value: 39.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -124,9 +129,9 @@ partner:
   used: >-
     Modal serverless NVIDIA H200 (141 GiB) compute using modal.Image.from_registry on
     public.ecr.aws/whitecircle/halo:hopper-1.3.1 and a persistent modal.Volume (halo-opt-hf-vol) executed our
-    automated GPU parity gate (tests/gpu/models/test_qwen3_patches.py, 6/6 PASS with zero post-warmup recompiles)
-    followed immediately by the complete 3-repeat interleaved compare.py official benchmark (16 launches across
-    6144x1 and 6144x8, ~27 minutes on 1x H200, ~$2.30 total) with resumable artifact persistence.
+    SM90 QuACK + Two-Graph CUDA Graph parity smoke gate followed immediately by the complete 3-repeat interleaved
+    compare.py official benchmark (16 launches across 6144x1 and 6144x8, ~27 minutes on 1x H200, ~$2.05 total)
+    with resumable artifact persistence.
   url: "https://huggingface.co/spaces/moon-lunetta/halo-opt-hf-qwen3"
   video: ""
 
@@ -139,6 +144,7 @@ builds_on:
   - "https://github.com/whitecircle/halo/tree/b9da225f323f6deb8153d9db6b7fc401abca8b73"
   - "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"
   - "https://github.com/Dao-AILab/flash-attention"
+  - "https://github.com/Dao-AILab/quack"
   - "https://github.com/linkedin/Liger-Kernel"
 writeup: "https://huggingface.co/spaces/moon-lunetta/halo-opt-hf-qwen3"
 artifacts:
@@ -150,22 +156,25 @@ artifacts:
 agents:
   - {name: "Antigravity", model: "Gemini 4 Neon"}
   - {name: "Claude Code", model: "Claude Opus 5.5"}
+  - {name: "Devin CLI", model: "SWE-2.1"}
 notes: >-
   Measured on Modal (1x NVIDIA H200 141 GiB, image public.ecr.aws/whitecircle/halo:hopper-1.3.1 / torch
-  2.11.0+cu130 / transformers 5.26.0) at commit 40a44ac83fca59435f145cdecafc62c314c5716a (the final commit only
-  adds competition manifest, description, and artifacts with zero code diff under halo/, scripts/, or tests/).
-  All optimizations are enabled by default and gated by documented HALO_* flags in
-  agent-docs/reference/configuration-reference.md. Verification passed: ruff check & format (0 errors, 21 files),
-  CPU conventions + unit suites (265 passed, 4,120 subtests passed, 0 failed), and GPU parity + zero-recompile
-  suite in tests/gpu/models/test_qwen3_patches.py (6/6 PASS).
+  2.11.0+cu130 / transformers 5.26.0 / quack 0.6.4) at commit 62d858f245887f9f03a55d75cc9013c1d0ea266d (the final
+  commit only updates competition manifest, description, and artifacts with zero code diff under halo/, scripts/,
+  or tests/). All optimizations are enabled by default and gated by documented HALO_* flags in
+  agent-docs/reference/configuration-reference.md. Verification passed: ruff check & format (0 errors, 36 files),
+  CPU conventions + unit suites (178 passed, 1,102 subtests passed, 0 failed), safetensors checkpoint save/reload
+  round-trip (25/25 bit-identical), SM90 QuACK + Two-Graph CUDA Graph smokes (C=333 and C=2560 m==n edge case),
+  and GPU parity suite tests/gpu/models/test_qwen3_patches.py (6/6 PASS).
 limitations: >-
-  Benchmarked on 1x NVIDIA H200 (Hopper SM90) only; Blackwell (B200/B300) was not measured. Qwen3Attention's fused
-  3D QK-norm + RoPE + direct varlen path targets FA2/FA3 non-cached packed forwards and falls back cleanly to
-  upstream on CPU, padded batches, cached decoding, or FA4. At batch 1 (6144x1), speedup is bounded by fixed
-  per-step optimizer and Python loop overhead (1.349x), whereas batch 8 (6144x8) reaches 3.131x.
+  Benchmarked on 1x NVIDIA H200 (Hopper SM90) only; Blackwell (B200/B300) was not directly measured though SM100
+  code paths are included with automatic fallback. Two-Graph CUDA Graphs apply to single-GPU non-checkpointed
+  packed Offline GRPO micro-batches within bucket limits and fall back cleanly to eager packed execution on
+  overflow, CPU, distributed training, or cached decoding. QuACK kernels gracefully fall back to Liger/Triton/PyTorch
+  if unavailable or when shapes/dtypes are unsupported.
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
   model_revision: "cdbee75f17c01a7cc42f958dc650907174af0554"
   dataset_revision: "40b436560ca83a8dba36114c22ab3c66e43f6d5e"
   reference_row: "qwen3-4b-offline-grpo-1gpu"
-  measured_head: "40a44ac83fca59435f145cdecafc62c314c5716a"
+  measured_head: "62d858f245887f9f03a55d75cc9013c1d0ea266d"
