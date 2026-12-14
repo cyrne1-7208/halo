@@ -1,0 +1,7 @@
+Ministral-3-8B offline GRPO 6144x8, H200
+base samples/s: [5.381166993826718, 5.422840243991428, 5.4072477565282115]
+head samples/s: [11.617690423689647, 11.63019318535052, 11.669192450730927]
+median ratio head/base: 2.150852653516625
+parity: [{'finite_loss': True, 'step1_loss': True, 'loss_mean': True, 'grad_norm': True, 'batch_digests': True}, {'finite_loss': True, 'step1_loss': True, 'loss_mean': True, 'grad_norm': True, 'batch_digests': True}, {'finite_loss': True, 'step1_loss': True, 'loss_mean': True, 'grad_norm': True, 'batch_digests': True}]
+PARITY_OK=True
+elapsed_s=658

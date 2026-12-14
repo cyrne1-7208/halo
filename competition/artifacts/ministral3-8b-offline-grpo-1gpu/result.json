@@ -1,0 +1,59 @@
+{
+  "model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+  "revision": "fb3313d27dd71163eb24636a1845883489b542f2",
+  "base_commit": "b9da225f323f6deb8153d9db6b7fc401abca8b73",
+  "samples_per_second": {
+    "base": [
+      5.381166993826718,
+      5.422840243991428,
+      5.4072477565282115
+    ],
+    "head": [
+      11.617690423689647,
+      11.63019318535052,
+      11.669192450730927
+    ]
+  },
+  "median": {
+    "base": 5.4072477565282115,
+    "head": 11.63019318535052
+  },
+  "ratio": 2.150852653516625,
+  "parity": [
+    {
+      "finite_loss": true,
+      "step1_loss": true,
+      "loss_mean": true,
+      "grad_norm": true,
+      "batch_digests": true
+    },
+    {
+      "finite_loss": true,
+      "step1_loss": true,
+      "loss_mean": true,
+      "grad_norm": true,
+      "batch_digests": true
+    },
+    {
+      "finite_loss": true,
+      "step1_loss": true,
+      "loss_mean": true,
+      "grad_norm": true,
+      "batch_digests": true
+    }
+  ],
+  "peak_mem_allocated_gib": {
+    "base": [
+      68.53333234786987,
+      68.53333234786987,
+      68.53333234786987
+    ],
+    "head": [
+      104.03841638565063,
+      104.03841638565063,
+      104.03841638565063
+    ]
+  },
+  "steps": 20,
+  "limitations": "full pytest suite and GPU manifest skipped; one H200 run, repeats interleaved B,H; throughput over steps 6..N."
+}
