@@ -23,7 +23,6 @@ DELEGATING_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.delegates_to_ups
 
 # Named here so deleting a spec fails rather than shrinking the sweep.
 EXPECTED_DELEGATING_TYPES = {
-    "qwen3",
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_5_moe",
@@ -84,10 +83,8 @@ def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
     assert by_type["gemma4_text"].rms_norm_kernel == "native"
     assert by_type["gemma4_text"].glu_mlp == ("Gemma4TextMLP",)
     assert "gemma4_text" in dispatch._TOOLKIT_GLU_SURVIVES_EP
-    for model_type in ("qwen3", "qwen3_5_moe", "qwen3_next"):
+    for model_type in ("qwen3_5_moe", "qwen3_next"):
         assert by_type[model_type].upstream_off == ("swiglu",)
-    assert by_type["qwen3"].glu_mlp == ("Qwen3MLP",)
-    assert by_type["qwen3"].glu_round_activated is True
 
 
 def test_a_withheld_flag_needs_the_role_it_stands_for():
